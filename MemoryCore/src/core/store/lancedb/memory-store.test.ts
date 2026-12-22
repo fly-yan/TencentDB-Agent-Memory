@@ -667,6 +667,33 @@ describe("LanceMemoryStore follow-up review fixes", () => {
     store.close();
   });
 
+  it("syncProfiles warns when a baseline CAS updates duplicate profile rows", async () => {
+    const warn = vi.fn();
+    const store = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 0,
+      logger: { debug: vi.fn(), info: vi.fn(), warn, error: vi.fn() },
+    });
+    await store.init();
+    const base = {
+      type: "l2" as const, filename: "f", contentMd5: "", teamId: "team", agentId: "agent",
+      createdAtMs: 1, updatedAtMs: 1,
+    };
+    await store.syncProfiles!([{ ...base, id: "dup", content: "v1", version: 1 }]);
+    const profiles = (store as unknown as { profiles: lance.Table }).profiles;
+    const rows = await profiles.query().toArray();
+    expect(rows).toHaveLength(1);
+    await profiles.add(rows as Record<string, unknown>[]);
+    warn.mockClear();
+
+    await store.syncProfiles!([
+      { ...base, id: "dup", content: "v2", version: 2, baselineVersion: 1 },
+    ]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("updated 2 rows for id=dup"));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("duplicate profile rows exist"));
+    store.close();
+  });
+
   it("TTL cleanup ignores empty timestamps and blocks deleting more than 80% at once", async () => {
     const cutoff = "2026-01-01T00:00:00.000Z";
 
