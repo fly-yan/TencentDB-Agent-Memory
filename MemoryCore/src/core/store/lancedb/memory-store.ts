@@ -1162,39 +1162,68 @@ export class LanceMemoryStore implements IMemoryStore {
         throw new Error(`${TAG} syncProfiles failed: store is closed`);
       }
 
-      // Optimistic lock (same contract as Mongo / TCVDB): when the caller
-      // supplies the version it last read, reject the write if the stored row has
-      // moved on. Rows without a baseline keep the unconditional upsert behavior.
-      // Serialized via _withProfileLock so concurrent writers cannot pass the
-      // version check simultaneously and silently overwrite each other.
-      const locked = records.filter((r) => r.baselineVersion !== undefined);
-      const rows = records.map(buildProfileRow);
+      // Optimistic lock (same contract as Mongo / TCVDB):
+      // - Records with `baselineVersion` use LanceDB's single-transaction conditional
+      //   `table.update({ where: "id = ... AND version = baseline", values })` + forced
+      //   `checkoutLatest()` on retry, so two independent connections/processes racing
+      //   on the same baseline version cannot silently overwrite each other.
+      // - If the row does not exist yet, fall back to insert-only
+      //   `mergeInsert("id").whenNotMatchedInsertAll()` (never overwriting an existing row).
+      // - Records without `baselineVersion` keep unconditional upsert semantics.
       const table = this.profiles;
+      const locked = records.filter((r) => r.baselineVersion !== undefined);
+      const unlocked = records.filter((r) => r.baselineVersion === undefined);
       try {
-        await this._withCommitRetry("syncProfiles", async () => {
-          if (locked.length > 0) {
-            await this._refreshTable(table);
-            const ids = locked.map((r) => lit(r.id)).join(", ");
-            const existing = await table.query().where(`id IN (${ids})`).toArray();
-            const currentVersions = new Map(
-              existing.map((row): [string, number] => [str(row.id), num(row.version)]),
-            );
-            for (const r of locked) {
-              const current = currentVersions.get(r.id);
-              if (current !== undefined && current !== r.baselineVersion) {
-                throw new Error(
-                  `${TAG} profile optimistic-lock conflict id=${r.id} ` +
-                  `baseline=${r.baselineVersion} current=${current}`,
-                );
-              }
+        for (const r of locked) {
+          const row = buildProfileRow(r);
+          const { id: _id, ...updateValues } = row;
+          await this._withCommitRetry(`syncProfiles(${r.id})`, async () => {
+            await this._refreshTable(table, true);
+            const res = await table.update({
+              where: `id = ${lit(r.id)} AND version = ${r.baselineVersion}`,
+              values: updateValues as Record<string, string | number>,
+            });
+            if (res.rowsUpdated > 0) {
+              return;
             }
-          }
-          // Transactional replace: keep the previous rows if the new write fails.
-          await table.mergeInsert("id")
-            .whenMatchedUpdateAll()
-            .whenNotMatchedInsertAll()
-            .execute(rows);
-        });
+            // No row matched (id, baselineVersion): distinguish between a version
+            // conflict on an existing row vs. a first-time insert of a missing row.
+            await this._refreshTable(table, true);
+            const existing = await table.query().where(`id = ${lit(r.id)}`).limit(1).toArray();
+            if (existing.length > 0) {
+              const current = num((existing[0] as Row).version);
+              throw new Error(
+                `${TAG} profile optimistic-lock conflict id=${r.id} ` +
+                `baseline=${r.baselineVersion} current=${current}`,
+              );
+            }
+            const mergeRes = await table
+              .mergeInsert("id")
+              .whenNotMatchedInsertAll()
+              .execute([row]);
+            const inserted = num((mergeRes as unknown as { numInsertedRows?: number })?.numInsertedRows, 1);
+            if (inserted === 0) {
+              await this._refreshTable(table, true);
+              const raced = await table.query().where(`id = ${lit(r.id)}`).limit(1).toArray();
+              const current = raced.length > 0 ? num((raced[0] as Row).version) : -1;
+              throw new Error(
+                `${TAG} profile optimistic-lock conflict id=${r.id} ` +
+                `baseline=${r.baselineVersion} current=${current}`,
+              );
+            }
+          });
+        }
+
+        if (unlocked.length > 0) {
+          const unlockedRows = unlocked.map(buildProfileRow);
+          await this._withCommitRetry("syncProfiles(upsert)", () =>
+            table
+              .mergeInsert("id")
+              .whenMatchedUpdateAll()
+              .whenNotMatchedInsertAll()
+              .execute(unlockedRows),
+          );
+        }
       } catch (err) {
         this.logger?.warn?.(`${TAG} syncProfiles failed: ${err instanceof Error ? err.message : String(err)}`);
         throw err;

@@ -322,6 +322,76 @@ describe("LanceDB S3 / MinIO URI & metadata helpers", () => {
     }
   });
 
+  it("enforces syncProfiles optimistic lock atomically across two independent LanceMemoryStore connections", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 0 });
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 0 });
+    try {
+      await Promise.all([s1.init(), s2.init()]);
+      const now = Date.now();
+      await s1.syncProfiles([{
+        id: "prof-race",
+        type: "l3",
+        filename: "persona.md",
+        content: "v1",
+        contentMd5: "m1",
+        teamId: "t1",
+        agentId: "a1",
+        userId: "u1",
+        version: 1,
+        createdAtMs: now,
+        updatedAtMs: now,
+      }]);
+
+      let both = 0;
+      let one = 0;
+      let neither = 0;
+      for (let round = 1; round <= 20; round++) {
+        const baseline = round;
+        const nextVersion = round + 1;
+        const [r1, r2] = await Promise.allSettled([
+          s1.syncProfiles([{
+            id: "prof-race",
+            type: "l3",
+            filename: "persona.md",
+            content: `s1-v${nextVersion}`,
+            contentMd5: `s1-${nextVersion}`,
+            teamId: "t1",
+            agentId: "a1",
+            userId: "u1",
+            version: nextVersion,
+            baselineVersion: baseline,
+            createdAtMs: now,
+            updatedAtMs: now + round,
+          }]),
+          s2.syncProfiles([{
+            id: "prof-race",
+            type: "l3",
+            filename: "persona.md",
+            content: `s2-v${nextVersion}`,
+            contentMd5: `s2-${nextVersion}`,
+            teamId: "t1",
+            agentId: "a1",
+            userId: "u1",
+            version: nextVersion,
+            baselineVersion: baseline,
+            createdAtMs: now,
+            updatedAtMs: now + round,
+          }]),
+        ]);
+        const okCount = [r1, r2].filter((r) => r.status === "fulfilled").length;
+        if (okCount === 2) both++;
+        else if (okCount === 1) one++;
+        else neither++;
+      }
+
+      expect({ both, one, neither }).toEqual({ both: 0, one: 20, neither: 0 });
+    } finally {
+      s1.close();
+      s2.close();
+    }
+  });
+
   it("does not update in-memory embedding meta cache when remote table write fails", async () => {
     const { LanceEmbeddingMetaStore } = await import("./embedding-meta.js");
     const fakeTable = {
