@@ -215,8 +215,12 @@ export class StorePool {
       : `sqlite:${instanceId}`;
     const cached = this.pool.get(instanceId);
 
-    // 命中且配置未变
-    if (cached && cached.configFingerprint === fingerprint) {
+    // 命中且配置未变（若 LanceDB 实例已降级，则跳过缓存触发重建）
+    if (
+      cached &&
+      cached.configFingerprint === fingerprint &&
+      !(backend === "lancedb" && cached.pooledStore.store.isDegraded?.())
+    ) {
       cached.lastAccessedAt = now;
       if (backend === "lancedb" && cached.pooledStore.needsReindex) {
         this.scheduleLanceReindex(instanceId, cached.pooledStore);
@@ -272,6 +276,14 @@ export class StorePool {
             // ignore
           }
           throw new Error(`${TAG} StorePool is closing`);
+        }
+
+        // 初始化失败进入降级状态时不写入 pool，避免瞬时网络/存储抖动导致实例永久降级
+        if (pooledStore.store.isDegraded?.()) {
+          this.logger.warn(
+            `${TAG} Skipping pool cache for degraded lancedb store (${instanceId}); next call will retry`,
+          );
+          return pooledStore;
         }
 
         // 写入 pool 前复检容量，避免多个不同 instanceId 并发冷启动同时绕过 LRU 淘汰导致超出 maxStores

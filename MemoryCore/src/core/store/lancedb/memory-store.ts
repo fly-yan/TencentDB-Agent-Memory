@@ -2,9 +2,9 @@
  * LanceDB memory store — embedded, file-backed vector + full-text store.
  *
  * Design notes:
- * - LanceDB tables are opened lazily and created on first init with a seed row
- *   (so the fixed-size vector column schema is inferred even before any data
- *   is written); the seed row is deleted immediately afterwards.
+ * - LanceDB tables are opened lazily and created on first init from an explicit
+ *   Arrow schema (including the fixed-size vector column when embeddings are
+ *   enabled), so no seed row is needed and concurrent cold starts are safe.
  * - Isolation is enforced twice: a SQL `where` predicate is pushed down to
  *   LanceDB, and results are re-checked with `rowMatchesIsolation()` after
  *   retrieval (over-fetch compensates for post-filtering).
@@ -48,7 +48,6 @@ import type {
   MemoryContentClearResult,
 } from "../types.js";
 import {
-  DEFAULT_ISOLATION_ID,
   rowMatchesIsolation,
 } from "../types.js";
 import type { MemoryRecord } from "../../record/l1-writer.js";
@@ -79,6 +78,10 @@ const ZERO_VEC_BUFFER = 8;
 const COMMIT_CONFLICT_RE = /commit conflict|retryable commit|concurrent.*commit|version.*already exists/i;
 const DEFAULT_COMMIT_MAX_RETRIES = 4;
 const DEFAULT_COMMIT_BASE_DELAY_MS = 50;
+const TABLE_OPEN_CREATE_MAX_ATTEMPTS = 8;
+const FTS_INDEX_MAX_RETRIES = 8;
+/** Default read consistency refresh interval (ms) for remote object-storage URIs. */
+export const DEFAULT_REMOTE_READ_CONSISTENCY_INTERVAL_MS = 5_000;
 
 export interface LanceOptimizeOptions {
   /** Prune table versions older than this many days (default: LanceDB's 7-day retention). */
@@ -224,8 +227,8 @@ export class LanceMemoryStore implements IMemoryStore {
    * Pull the latest committed table version before read-check-write paths on
    * remote object storage so another worker's write isn't missed by a stale handle.
    */
-  private async _refreshTable(table: Table | undefined): Promise<void> {
-    if (!table || !this.isRemote) return;
+  private async _refreshTable(table: Table | undefined, force = false): Promise<void> {
+    if (!table || (!force && !this.isRemote)) return;
     const maybeCheckout = (table as unknown as { checkoutLatest?: () => Promise<void> }).checkoutLatest;
     if (typeof maybeCheckout === "function") {
       try {
@@ -241,7 +244,7 @@ export class LanceMemoryStore implements IMemoryStore {
   init(providerInfo?: EmbeddingProviderInfo): MaybePromise<StoreInitResult> {
     if (!this.initPromise) {
       this.embeddingInfo = providerInfo;
-      this.initPromise = this._init().catch((err) => {
+      const attempt = this._init().catch((err) => {
         try {
           this.conn?.close();
         } catch { /* already closed */ }
@@ -253,15 +256,22 @@ export class LanceMemoryStore implements IMemoryStore {
         this.embeddingMeta.reset();
         this.ftsAvailable = false;
         this.degraded = true;
+        // Clear initPromise so a transient S3/network/cold-start failure does not
+        // permanently trap this instance in a degraded state on future init() retries.
+        if (this.initPromise === attempt) {
+          this.initPromise = undefined;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         this.logger?.warn?.(`${TAG} init failed; store degraded: ${msg}`);
         return { needsReindex: false, reason: `lancedb init failed: ${msg}` };
       });
+      this.initPromise = attempt;
     }
     return this.initPromise;
   }
 
   private async _init(): Promise<StoreInitResult> {
+    this.degraded = false;
     const { lance } = await this._loadDeps();
     if (!this.isRemote) {
       fs.mkdirSync(this.uri, { recursive: true });
@@ -270,22 +280,26 @@ export class LanceMemoryStore implements IMemoryStore {
     if (this.storageOptions) {
       connectOpts.storageOptions = this.storageOptions;
     }
-    if (this.readConsistencyIntervalMs !== undefined && this.readConsistencyIntervalMs >= 0) {
-      connectOpts.readConsistencyInterval = this.readConsistencyIntervalMs / 1000;
+    const effectiveConsistencyMs =
+      this.readConsistencyIntervalMs !== undefined
+        ? this.readConsistencyIntervalMs
+        : this.isRemote
+          ? DEFAULT_REMOTE_READ_CONSISTENCY_INTERVAL_MS
+          : undefined;
+    if (effectiveConsistencyMs !== undefined && effectiveConsistencyMs >= 0) {
+      connectOpts.readConsistencyInterval = effectiveConsistencyMs / 1000;
     }
     this.conn = Object.keys(connectOpts).length > 0
       ? await lance.connect(this.uri, connectOpts)
       : await lance.connect(this.uri);
-    const existing = new Set(await this.conn.tableNames());
 
-    this.l1 = existing.has(L1_TABLE) ? await this.conn.openTable(L1_TABLE) : await this._createL1();
-    this.l0 = existing.has(L0_TABLE) ? await this.conn.openTable(L0_TABLE) : await this._createL0();
-    this.profiles = existing.has(PROFILE_TABLE)
-      ? await this.conn.openTable(PROFILE_TABLE)
-      : await this._createProfiles();
-    this.metaTable = existing.has(EMBEDDING_META_TABLE)
-      ? await this.conn.openTable(EMBEDDING_META_TABLE)
-      : await this._createMetaTable();
+    this.l1 = await this._openOrCreateTable(L1_TABLE, () => this._createL1());
+    this.l0 = await this._openOrCreateTable(L0_TABLE, () => this._createL0());
+    this.profiles = await this._openOrCreateTable(PROFILE_TABLE, () => this._createProfiles());
+    this.metaTable = await this._openOrCreateTable(
+      EMBEDDING_META_TABLE,
+      () => this._createMetaTable(),
+    );
 
     // Reconcile the on-disk vector column with the configured embedding space
     // before advertising capabilities: a changed embedding requires re-indexing.
@@ -432,99 +446,173 @@ export class LanceMemoryStore implements IMemoryStore {
     return this.embeddingMeta.hasPending();
   }
 
-  private _seedRow(base: Row): Row {
-    return {
-      ...base,
-      ...(this.vecReady ? { vector: new Array(this.dimensions).fill(0) } : {}),
-    };
+  /**
+   * Concurrency-safe open-or-create for cold starts across multiple processes/nodes.
+   * Does not trust a one-shot `tableNames()` snapshot (a racing creator may have
+   * created the directory before `_versions/` finished committing), uses
+   * `createEmptyTable(..., { mode: "create" })` with no dummy seed row, and
+   * retries both `openTable` and `createFn` inside one unified backoff loop.
+   */
+  private async _openOrCreateTable(
+    name: string,
+    createFn: () => Promise<Table>,
+  ): Promise<Table> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < TABLE_OPEN_CREATE_MAX_ATTEMPTS; attempt++) {
+      try {
+        return await this.conn!.openTable(name);
+      } catch (openErr) {
+        lastErr = openErr;
+      }
+      try {
+        return await createFn();
+      } catch (createErr) {
+        lastErr = createErr;
+      }
+      const delayMs =
+        DEFAULT_COMMIT_BASE_DELAY_MS * Math.min(2 ** attempt, 8) +
+        Math.floor(Math.random() * 60);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
+  private async _buildSchema(
+    columns: Array<[string, "utf8" | "float64"]>,
+    includeVector: boolean,
+  ): Promise<InstanceType<ArrowModule["Schema"]>> {
+    const { arrow } = await this._loadDeps();
+    const fields: Array<InstanceType<ArrowModule["Field"]>> = columns.map(
+      ([name, kind]) =>
+        new arrow.Field(
+          name,
+          kind === "float64" ? new arrow.Float64() : new arrow.Utf8(),
+          true,
+        ),
+    );
+    if (includeVector && this.vecReady) {
+      const vectorType = new arrow.FixedSizeList(
+        this.dimensions,
+        new arrow.Field("item", new arrow.Float32(), true),
+      );
+      fields.push(new arrow.Field("vector", vectorType, true));
+    }
+    return new arrow.Schema(fields);
   }
 
   private async _createL1(): Promise<Table> {
-    const seed = this._seedRow({
-      record_id: "__seed__",
-      content: "",
-      [FTS_COLUMN]: "",
-      type: "",
-      priority: 0,
-      scene_name: "",
-      session_key: "",
-      session_id: "",
-      team_id: DEFAULT_ISOLATION_ID,
-      task_id: "",
-      user_id: DEFAULT_ISOLATION_ID,
-      agent_id: DEFAULT_ISOLATION_ID,
-      version: 0,
-      timestamp_str: "",
-      timestamp_start: "",
-      timestamp_end: "",
-      created_time: "",
-      updated_time: "",
-      metadata_json: "{}",
-    });
-    const table = await this.conn!.createTable(L1_TABLE, [seed], { mode: "overwrite" });
-    await table.delete("record_id = '__seed__'");
-    return table;
+    const schema = await this._buildSchema(
+      [
+        ["record_id", "utf8"],
+        ["content", "utf8"],
+        [FTS_COLUMN, "utf8"],
+        ["type", "utf8"],
+        ["priority", "float64"],
+        ["scene_name", "utf8"],
+        ["session_key", "utf8"],
+        ["session_id", "utf8"],
+        ["team_id", "utf8"],
+        ["task_id", "utf8"],
+        ["user_id", "utf8"],
+        ["agent_id", "utf8"],
+        ["version", "float64"],
+        ["timestamp_str", "utf8"],
+        ["timestamp_start", "utf8"],
+        ["timestamp_end", "utf8"],
+        ["created_time", "utf8"],
+        ["updated_time", "utf8"],
+        ["metadata_json", "utf8"],
+      ],
+      true,
+    );
+    return await this.conn!.createEmptyTable(L1_TABLE, schema, { mode: "create" });
   }
 
   private async _createL0(): Promise<Table> {
-    const seed = this._seedRow({
-      record_id: "__seed__",
-      session_key: "",
-      session_id: "",
-      team_id: DEFAULT_ISOLATION_ID,
-      task_id: "",
-      user_id: DEFAULT_ISOLATION_ID,
-      agent_id: DEFAULT_ISOLATION_ID,
-      role: "",
-      message_text: "",
-      [FTS_COLUMN]: "",
-      recorded_at: "",
-      timestamp: 0,
-    });
-    const table = await this.conn!.createTable(L0_TABLE, [seed], { mode: "overwrite" });
-    await table.delete("record_id = '__seed__'");
-    return table;
+    const schema = await this._buildSchema(
+      [
+        ["record_id", "utf8"],
+        ["session_key", "utf8"],
+        ["session_id", "utf8"],
+        ["team_id", "utf8"],
+        ["task_id", "utf8"],
+        ["user_id", "utf8"],
+        ["agent_id", "utf8"],
+        ["role", "utf8"],
+        ["message_text", "utf8"],
+        [FTS_COLUMN, "utf8"],
+        ["recorded_at", "utf8"],
+        ["timestamp", "float64"],
+      ],
+      true,
+    );
+    return await this.conn!.createEmptyTable(L0_TABLE, schema, { mode: "create" });
   }
 
   private async _createProfiles(): Promise<Table> {
-    const seed: Row = {
-      id: "__seed__",
-      type: "l2",
-      filename: "",
-      content: "",
-      content_md5: "",
-      team_id: "",
-      agent_id: "",
-      user_id: "",
-      session_id: "",
-      version: 0,
-      created_at_ms: 0,
-      updated_at_ms: 0,
-    };
-    const table = await this.conn!.createTable(PROFILE_TABLE, [seed], { mode: "overwrite" });
-    await table.delete("id = '__seed__'");
-    return table;
+    const schema = await this._buildSchema(
+      [
+        ["id", "utf8"],
+        ["type", "utf8"],
+        ["filename", "utf8"],
+        ["content", "utf8"],
+        ["content_md5", "utf8"],
+        ["team_id", "utf8"],
+        ["agent_id", "utf8"],
+        ["user_id", "utf8"],
+        ["session_id", "utf8"],
+        ["version", "float64"],
+        ["created_at_ms", "float64"],
+        ["updated_at_ms", "float64"],
+      ],
+      false,
+    );
+    return await this.conn!.createEmptyTable(PROFILE_TABLE, schema, { mode: "create" });
   }
 
   private async _createMetaTable(): Promise<Table> {
-    const table = await this.conn!.createTable(EMBEDDING_META_TABLE, [
-      { key: "__seed__", payload: "{}" },
-    ]);
-    await table.delete("key = '__seed__'");
-    return table;
+    const schema = await this._buildSchema(
+      [
+        ["key", "utf8"],
+        ["payload", "utf8"],
+      ],
+      false,
+    );
+    return await this.conn!.createEmptyTable(EMBEDDING_META_TABLE, schema, { mode: "create" });
   }
 
   private async _ensureFtsIndex(table: Table, column: string): Promise<boolean> {
-    try {
-      const { lance } = await this._loadDeps();
+    const hasFts = async (): Promise<boolean> => {
       const indices = await table.listIndices();
       // LanceDB reports FTS indices as `indexType: "FTS"`; accept the older
       // "inverted" spelling too so existing datasets are recognized as well.
-      if (indices.some((i) => (i.columns ?? []).includes(column) &&
-          ["fts", "inverted"].includes((i.indexType ?? "").toLowerCase()))) return true;
-      await table.createIndex(column, { config: lance.Index.fts() });
+      return indices.some(
+        (i) =>
+          (i.columns ?? []).includes(column) &&
+          ["fts", "inverted"].includes((i.indexType ?? "").toLowerCase()),
+      );
+    };
+    try {
+      const { lance } = await this._loadDeps();
+      await this._refreshTable(table, true);
+      if (await hasFts()) return true;
+      await this._withCommitRetry(
+        `createFtsIndex(${column})`,
+        async () => {
+          await this._refreshTable(table, true);
+          if (await hasFts()) return;
+          await table.createIndex(column, { config: lance.Index.fts() });
+        },
+        FTS_INDEX_MAX_RETRIES,
+      );
       return true;
     } catch (err) {
+      // Another concurrent cold-start node may have finished creating the FTS index
+      // right as our attempt failed — refresh once more before declaring unavailable.
+      try {
+        await this._refreshTable(table, true);
+        if (await hasFts()) return true;
+      } catch { /* ignore */ }
       this.logger?.warn?.(
         `${TAG} FTS index unavailable: ${err instanceof Error ? err.message : String(err)}`,
       );
