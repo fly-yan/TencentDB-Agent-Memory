@@ -256,7 +256,7 @@ memory:
   storeBackend: "lancedb"
   lancedb:
     uri: "s3://your-bucket/agent-memory"
-    readConsistencyIntervalMs: 5000   # 多节点共享读时按间隔刷新表版本
+    readConsistencyIntervalMs: 5000   # 远程模式默认 5000ms；设 0 为每次读强一致刷新
     storageOptions:
       region: "us-east-1"
       # 以下为 MinIO / 自建 S3 兼容存储按需配置；AWS S3 使用 IAM Role 时可省略密钥

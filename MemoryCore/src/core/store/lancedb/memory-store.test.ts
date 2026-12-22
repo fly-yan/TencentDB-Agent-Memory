@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as lance from "@lancedb/lancedb";
-import { LanceMemoryStore, isRetryableCommitConflict } from "./memory-store.js";
+import { DEFAULT_REMOTE_READ_CONSISTENCY_INTERVAL_MS, LanceMemoryStore, isRetryableCommitConflict } from "./memory-store.js";
 import {
   isRemoteLanceUri,
   joinLanceUri,
@@ -265,6 +265,85 @@ describe("LanceDB S3 / MinIO URI & metadata helpers", () => {
     expect(res.optimizedTables).toContain("l0_conversations");
     store.close();
   });
+
+  it("handles concurrent cold-start init across 8 independent connections with zero degraded and full FTS", async () => {
+    const dir = freshDir();
+    const stores = Array.from({ length: 8 }, () => new LanceMemoryStore({ uri: dir, dimensions: 0 }));
+    try {
+      await Promise.all(stores.map((s) => s.init()));
+      const degradedCount = stores.filter((s) => s.isDegraded()).length;
+      const ftsReadyCount = stores.filter((s) => s.getCapabilities().ftsSearch).length;
+      expect(degradedCount).toBe(0);
+      expect(ftsReadyCount).toBe(stores.length);
+      // Verify no residual __seed__ rows exist in any table.
+      expect(await stores[0].countL1()).toBe(0);
+      expect(await stores[0].countL0()).toBe(0);
+    } finally {
+      for (const s of stores) s.close();
+    }
+  });
+
+  it("defaults readConsistencyInterval to 5s on remote URIs when omitted", async () => {
+    const connectSpy = vi.spyOn(lance, "connect").mockRejectedValueOnce(new Error("mock s3 offline"));
+    try {
+      const store = new LanceMemoryStore({
+        uri: "s3://test-bucket/default-consistency",
+        dimensions: 0,
+      });
+      await store.init();
+      expect(connectSpy).toHaveBeenCalledWith("s3://test-bucket/default-consistency", {
+        readConsistencyInterval: DEFAULT_REMOTE_READ_CONSISTENCY_INTERVAL_MS / 1000,
+      });
+      store.close();
+    } finally {
+      connectSpy.mockRestore();
+    }
+  });
+
+  it("recovers from a transient init failure and StorePool does not cache degraded LanceDB instances", async () => {
+    const dataDir = freshDir();
+    const noopLogger = { info: () => {}, warn: () => {}, error: () => {} };
+    const cfg = parseConfig({ storeBackend: "lancedb", embedding: { enabled: false } });
+    const pool = new StorePool({ mode: "lancedb", memoryCfg: cfg, dataDir, logger: noopLogger });
+    pool.setGraceCloseDelay(0);
+    const connectSpy = vi.spyOn(lance, "connect").mockRejectedValueOnce(new Error("transient network timeout"));
+    try {
+      const first = await pool.getStore("inst-retry", null);
+      expect(first.store.isDegraded?.()).toBe(true);
+      const internalPool = (pool as unknown as { pool: Map<string, unknown> }).pool;
+      expect(internalPool.has("inst-retry")).toBe(false);
+
+      const second = await pool.getStore("inst-retry", null);
+      expect(second.store.isDegraded?.()).toBe(false);
+      expect(internalPool.has("inst-retry")).toBe(true);
+    } finally {
+      connectSpy.mockRestore();
+      await pool.closeAll();
+    }
+  });
+
+  it("does not update in-memory embedding meta cache when remote table write fails", async () => {
+    const { LanceEmbeddingMetaStore } = await import("./embedding-meta.js");
+    const fakeTable = {
+      mergeInsert() {
+        return {
+          whenMatchedUpdateAll() { return this; },
+          whenNotMatchedInsertAll() { return this; },
+          async execute() { throw new Error("s3 access denied"); },
+        };
+      },
+    };
+    const metaStore = new LanceEmbeddingMetaStore({
+      uri: "s3://bucket/prefix",
+      isRemote: true,
+      getTable: () => fakeTable as unknown as import("@lancedb/lancedb").Table,
+      retry: async (_label, fn) => fn(),
+    });
+    await expect(
+      metaStore.write({ dimensions: 4, pendingReindex: true, pendingReason: "test" }),
+    ).rejects.toThrow("s3 access denied");
+    expect(metaStore.hasPending()).toBe(false);
+  });
 });
 
 describe.skipIf(!process.env.LANCEDB_S3_TEST_URI)("LanceMemoryStore S3 / MinIO integration", () => {
@@ -295,6 +374,33 @@ describe.skipIf(!process.env.LANCEDB_S3_TEST_URI)("LanceMemoryStore S3 / MinIO i
     const hits = await store.searchL1Vector(new Float32Array([1, 0, 0, 0]), 5, { teamId: "team-1" });
     expect(hits.map((h) => h.record_id)).toContain("s3-r1");
     store.close();
+  });
+
+  it("survives concurrent cold-start init and exposes cross-connection writes on S3/MinIO", async () => {
+    const baseUri = process.env.LANCEDB_S3_TEST_URI!;
+    const runUri = joinLanceUri(baseUri, `it-concurrent-${Date.now()}`);
+    const resolved = resolveLanceConnectionConfig({ uri: runUri, readConsistencyIntervalMs: 0 });
+    const stores = Array.from({ length: 4 }, () => new LanceMemoryStore({
+      uri: runUri,
+      dimensions: 4,
+      storageOptions: resolved.storageOptions,
+      readConsistencyIntervalMs: 0,
+    }));
+    try {
+      await Promise.all(stores.map((s) => s.init({ provider: "openai", model: "test-s3" })));
+      expect(stores.every((s) => !s.isDegraded())).toBe(true);
+      expect(stores.every((s) => s.getCapabilities().ftsSearch)).toBe(true);
+
+      const [reader, writer] = stores;
+      await writer.upsertL1(
+        l1("s3-vis-1", "2026-01-01T00:00:00Z", { content: "visible across connections" }),
+        new Float32Array([0, 1, 0, 0]),
+      );
+      const seen = await reader.queryL1Records({ recordIds: ["s3-vis-1"] });
+      expect(seen.map((r) => r.record_id)).toEqual(["s3-vis-1"]);
+    } finally {
+      for (const s of stores) s.close();
+    }
   });
 });
 
