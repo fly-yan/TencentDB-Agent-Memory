@@ -26,8 +26,12 @@ export interface ManifestStoreInfo {
     path: string;
   };
   lancedb?: {
-    /** Relative path to the LanceDB dataset directory (relative to dataDir). */
-    path: string;
+    /** Relative path to the local LanceDB dataset directory (when using local storage). */
+    path?: string;
+    /** Sanitized remote dataset URI (e.g. "s3://bucket/prefix", never includes credentials). */
+    uri?: string;
+    /** Sanitized S3-compatible endpoint URL, if configured. */
+    endpoint?: string;
   };
   tcvdb?: {
     url: string;
@@ -112,6 +116,8 @@ export interface StoreConfigSnapshot {
   type: "sqlite" | "tcvdb" | "mongodb" | "lancedb";
   sqlitePath?: string;
   lancedbPath?: string;
+  lancedbUri?: string;
+  lancedbEndpoint?: string;
   tcvdbUrl?: string;
   tcvdbDatabase?: string;
   tcvdbAlias?: string;
@@ -127,7 +133,12 @@ export function buildStoreInfo(snapshot: StoreConfigSnapshot): ManifestStoreInfo
   if (snapshot.type === "sqlite") {
     info.sqlite = { path: snapshot.sqlitePath ?? "vectors.db" };
   } else if (snapshot.type === "lancedb") {
-    info.lancedb = { path: snapshot.lancedbPath ?? "lance" };
+    info.lancedb = snapshot.lancedbUri
+      ? {
+          uri: snapshot.lancedbUri,
+          ...(snapshot.lancedbEndpoint ? { endpoint: snapshot.lancedbEndpoint } : {}),
+        }
+      : { path: snapshot.lancedbPath ?? "lance" };
   } else if (snapshot.type === "mongodb") {
     info.mongodb = {
       endpoint: snapshot.mongoEndpoint!,
@@ -167,6 +178,12 @@ export function diffStoreBinding(
   if (persisted.type === "lancedb" && current.type === "lancedb") {
     if (persisted.lancedb?.path !== current.lancedb?.path) {
       diffs.push(`lancedb path changed: ${persisted.lancedb?.path} → ${current.lancedb?.path}`);
+    }
+    if (persisted.lancedb?.uri !== current.lancedb?.uri) {
+      diffs.push(`lancedb uri changed: ${persisted.lancedb?.uri} → ${current.lancedb?.uri}`);
+    }
+    if (persisted.lancedb?.endpoint !== current.lancedb?.endpoint) {
+      diffs.push(`lancedb endpoint changed: ${persisted.lancedb?.endpoint} → ${current.lancedb?.endpoint}`);
     }
   }
 

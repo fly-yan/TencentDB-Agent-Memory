@@ -21,6 +21,12 @@ import type { MemoryTdaiConfig } from "../../config.js";
 import type { IMemoryStore, StoreLogger } from "./types.js";
 import type { EmbeddingService } from "./embedding.js";
 import { createEmbeddingService, NoopEmbeddingService } from "./embedding.js";
+import {
+  isRemoteLanceUri,
+  joinLanceUri,
+  resolveLanceConnectionConfig,
+  sanitizeLanceUri,
+} from "./lancedb/uri.js";
 import { VectorStore } from "./sqlite/memory-store.js";
 import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
 import { TcvdbSkillStore } from "./tcvdb/skill-store.js";
@@ -205,7 +211,7 @@ export class StorePool {
     const fingerprint =
       backend === "mongodb" && mongoConfig ? this.computeMongoFingerprint(mongoConfig)
       : backend === "tcvdb" && vdbConfig ? this.computeFingerprint(vdbConfig)
-      : backend === "lancedb" ? `lancedb:${instanceId}`
+      : backend === "lancedb" ? this.computeLanceFingerprint(instanceId)
       : `sqlite:${instanceId}`;
     const cached = this.pool.get(instanceId);
 
@@ -282,7 +288,7 @@ export class StorePool {
         });
 
         this.logger.info(
-          `${TAG} Created lancedb store for ${instanceId}: lancedb @ ${this.getLancePath(instanceId)} (pool size: ${this.pool.size})`,
+          `${TAG} Created lancedb store for ${instanceId}: lancedb @ ${sanitizeLanceUri(this.getLancePath(instanceId))} (pool size: ${this.pool.size})`,
         );
 
         return pooledStore;
@@ -359,9 +365,7 @@ export class StorePool {
     const task = pooledStore.store
       .reindexAll((text) => embedSvc.embed(text))
       .then((res) => {
-        const stillPending =
-          typeof (pooledStore.store as { hasPendingReindex?: () => boolean }).hasPendingReindex === "function" &&
-          (pooledStore.store as { hasPendingReindex: () => boolean }).hasPendingReindex();
+        const stillPending = pooledStore.store.hasPendingReindex?.() === true;
         if (stillPending) {
           pooledStore.needsReindex = true;
           this.logger.warn(
@@ -624,6 +628,12 @@ export class StorePool {
   // Internal — LanceDB Store
   // ════════════════════════════════════════════════════════
 
+  private computeLanceFingerprint(instanceId: string): string {
+    const conn = resolveLanceConnectionConfig(this.memoryCfg.lancedb);
+    const safeUri = sanitizeLanceUri(this.getLancePath(instanceId));
+    return `lancedb:${safeUri}|${conn.safeEndpoint ?? ""}|${conn.safeRegion ?? ""}|${conn.readConsistencyIntervalMs ?? ""}`;
+  }
+
   private async createLanceStore(instanceId: string): Promise<PooledStore> {
     const { LanceMemoryStore } = await import("./lancedb/memory-store.js");
     let embeddingService: EmbeddingService | undefined;
@@ -640,10 +650,19 @@ export class StorePool {
       }, this.logger as StoreLogger);
     }
     const dims = !embCfg.enabled || embCfg.provider === "none" ? 0 : (embCfg.dimensions ?? 0);
-    const dbPath = this.getLancePath(instanceId);
-    const dbDir = path.dirname(dbPath);
-    if (!existsSync(dbDir)) mkdirSync(dbDir, { recursive: true });
-    const store = new LanceMemoryStore({ uri: dbPath, dimensions: dims, logger: this.logger as StoreLogger });
+    const lanceConn = resolveLanceConnectionConfig(this.memoryCfg.lancedb);
+    const dbUri = this.getLancePath(instanceId);
+    if (!isRemoteLanceUri(dbUri)) {
+      const dbDir = path.dirname(dbUri);
+      if (!existsSync(dbDir)) mkdirSync(dbDir, { recursive: true });
+    }
+    const store = new LanceMemoryStore({
+      uri: dbUri,
+      dimensions: dims,
+      storageOptions: lanceConn.storageOptions,
+      readConsistencyIntervalMs: lanceConn.readConsistencyIntervalMs,
+      logger: this.logger as StoreLogger,
+    });
     return {
       store,
       embedding: (embeddingService ?? new NoopEmbeddingService()) as unknown as EmbeddingService,
@@ -652,6 +671,13 @@ export class StorePool {
   }
 
   private getLancePath(instanceId: string): string {
+    const lanceConn = resolveLanceConnectionConfig(this.memoryCfg.lancedb);
+    if (lanceConn.baseUri) {
+      if (instanceId === "default") {
+        return lanceConn.baseUri;
+      }
+      return joinLanceUri(lanceConn.baseUri, "instances", instanceId);
+    }
     if (instanceId === "default") {
       return path.join(this.dataDir, "lance");
     }

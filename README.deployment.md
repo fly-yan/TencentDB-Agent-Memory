@@ -245,7 +245,31 @@ memory:
     dimensions: 1536
 ```
 
-Gateway 服务模式下也可通过 `STORE_MODE=lancedb` 选择；每个 `service_id` 的数据落在 `<baseDir>/instances/<service_id>/lance/`（默认实例在 `<baseDir>/lance/`），与 SQLite 一样支持按实例的多租户隔离。
+Gateway 服务模式下也可通过 `STORE_MODE=lancedb` 选择；本地模式下每个 `service_id` 的数据落在 `<baseDir>/instances/<service_id>/lance/`（默认实例在 `<baseDir>/lance/`），与 SQLite 一样支持按实例的多租户隔离。
+
+##### 使用 AWS S3 / MinIO 对象存储（数据湖模式）
+
+配置 `memory.lancedb.uri`（或环境变量 `LANCEDB_URI`）为 `s3://` 路径后，LanceDB 会直接读写对象存储，多租户实例按 `<uri>/instances/<service_id>` 隔离，且无需本地持久化磁盘：
+
+```yaml
+memory:
+  storeBackend: "lancedb"
+  lancedb:
+    uri: "s3://your-bucket/agent-memory"
+    readConsistencyIntervalMs: 5000   # 多节点共享读时按间隔刷新表版本
+    storageOptions:
+      region: "us-east-1"
+      # 以下为 MinIO / 自建 S3 兼容存储按需配置；AWS S3 使用 IAM Role 时可省略密钥
+      endpoint: "http://minio:9000"
+      allow_http: "true"
+      virtual_hosted_style_request: "false"
+```
+
+也可通过环境变量配置（YAML 显式项优先）：`LANCEDB_URI`、`LANCEDB_S3_ENDPOINT`、`LANCEDB_S3_REGION`、`LANCEDB_S3_ACCESS_KEY_ID`、`LANCEDB_S3_SECRET_ACCESS_KEY`、`LANCEDB_S3_SESSION_TOKEN`、`LANCEDB_S3_ALLOW_HTTP`、`LANCEDB_S3_VIRTUAL_HOSTED_STYLE`、`LANCEDB_READ_CONSISTENCY_INTERVAL_MS`。
+
+> **对象存储部署注意事项**：
+> - **多节点写入**：Embedded + S3 推荐**单写多读**或按 `service_id` 粘性路由到固定节点；虽然写路径已内置 Commit Conflict 指数退避重试，但高频多节点并发写仍会产生重试开销，且底层 S3 / MinIO 需支持 Conditional Put（`If-None-Match`）。
+> - **表维护**：Embedded 模式无后台压缩线程，建议在低峰期由单节点定期调用 `store.optimize({ cleanupOlderThanDays })` 合并小文件、清理旧版本并增量刷新 FTS 索引。
 
 #### K8s 部署
 

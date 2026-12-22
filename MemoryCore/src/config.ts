@@ -244,6 +244,16 @@ export interface TcvdbConfig {
 /** Storage backend type. */
 export type StoreBackend = "sqlite" | "tcvdb" | "mongodb" | "lancedb";
 
+/** LanceDB backend configuration (local directory or S3/MinIO object storage). */
+export interface LanceDbConfig {
+  /** Base dataset URI (e.g. "s3://bucket/prefix" or local directory). Defaults to <dataDir>/lance. */
+  uri?: string;
+  /** Storage options forwarded to `@lancedb/lancedb` connect() (region, endpoint, credentials, allow_http, etc.). */
+  storageOptions?: Record<string, string>;
+  /** Multi-node read consistency refresh interval in ms (mapped to LanceDB seconds). */
+  readConsistencyIntervalMs?: number;
+}
+
 /** Report settings — controls metric/event reporting. */
 export interface ReportConfig {
   /** Enable reporting (default: true) */
@@ -402,6 +412,8 @@ export interface MemoryTdaiConfig {
   storeBackend: StoreBackend;
   /** Tencent Cloud VectorDB configuration (required when storeBackend = "tcvdb") */
   tcvdb: TcvdbConfig;
+  /** Optional LanceDB backend configuration (used when storeBackend = "lancedb") */
+  lancedb?: LanceDbConfig;
   /** BM25 sparse vector encoding (local @tencentdb-agent-memory/tcvdb-text) */
   bm25: BM25Config;
   /** Local JSONL cleanup settings */
@@ -625,6 +637,30 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
   // --- TCVDB config ---
   const tcvdbGroup = obj(c, "tcvdb");
 
+  // --- LanceDB config ---
+  const lancedbGroup = obj(c, "lancedb");
+  const lancedbStorageRaw = obj(lancedbGroup, "storageOptions");
+  const lancedbStorageOptions: Record<string, string> = {};
+  for (const [k, v] of Object.entries(lancedbStorageRaw)) {
+    if (typeof v === "string" && v.trim().length > 0) {
+      lancedbStorageOptions[k] = v.trim();
+    } else if (typeof v === "boolean" || typeof v === "number") {
+      lancedbStorageOptions[k] = String(v);
+    }
+  }
+  const lancedbUri = optStr(lancedbGroup, "uri");
+  const lancedbReadConsistencyMs = num(lancedbGroup, "readConsistencyIntervalMs");
+  const lancedbConfig: LanceDbConfig | undefined =
+    lancedbUri || Object.keys(lancedbStorageOptions).length > 0 || lancedbReadConsistencyMs !== undefined
+      ? {
+          ...(lancedbUri ? { uri: lancedbUri } : {}),
+          ...(Object.keys(lancedbStorageOptions).length > 0 ? { storageOptions: lancedbStorageOptions } : {}),
+          ...(lancedbReadConsistencyMs !== undefined && lancedbReadConsistencyMs >= 0
+            ? { readConsistencyIntervalMs: lancedbReadConsistencyMs }
+            : {}),
+        }
+      : undefined;
+
   const memoryCleanup: MemoryCleanupConfig = {
     retentionDays,
     enabled: retentionDays != null,
@@ -765,6 +801,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       timeout: num(tcvdbGroup, "timeout") ?? 10000,
       caPemPath: str(tcvdbGroup, "caPemPath") || undefined,
     },
+    ...(lancedbConfig ? { lancedb: lancedbConfig } : {}),
     bm25: {
       enabled: bool(bm25Group, "enabled") ?? true,
       language: (str(bm25Group, "language") === "en" ? "en" : "zh") as "zh" | "en",

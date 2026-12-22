@@ -205,3 +205,39 @@ export function resolveV3StrictIsolation(): boolean {
   const raw = (ENV.V3_STRICT_ISOLATION ?? "").trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "on" || raw === "yes";
 }
+
+/** Connection details for optional LanceDB object-storage (S3 / MinIO) mode. */
+export interface LanceEnvConfig {
+  uri: string;
+  endpoint: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken: string;
+  allowHttp: string;
+  virtualHostedStyle: string;
+  readConsistencyIntervalMs?: number;
+}
+
+/** Read LANCEDB_* environment variables into a structured config object. */
+export function readLanceEnvConfig(): LanceEnvConfig {
+  const rawConsistency = ENV.LANCEDB_READ_CONSISTENCY_INTERVAL_MS;
+  let readConsistencyIntervalMs: number | undefined;
+  if (rawConsistency) {
+    const parsed = Number.parseInt(rawConsistency, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      readConsistencyIntervalMs = parsed;
+    }
+  }
+  return {
+    uri: ENV.LANCEDB_URI ?? "",
+    endpoint: ENV.LANCEDB_S3_ENDPOINT ?? "",
+    region: ENV.LANCEDB_S3_REGION ?? "",
+    accessKeyId: ENV.LANCEDB_S3_ACCESS_KEY_ID ?? "",
+    secretAccessKey: ENV.LANCEDB_S3_SECRET_ACCESS_KEY ?? "",
+    sessionToken: ENV.LANCEDB_S3_SESSION_TOKEN ?? "",
+    allowHttp: ENV.LANCEDB_S3_ALLOW_HTTP ?? "",
+    virtualHostedStyle: ENV.LANCEDB_S3_VIRTUAL_HOSTED_STYLE ?? "",
+    readConsistencyIntervalMs,
+  };
+}
