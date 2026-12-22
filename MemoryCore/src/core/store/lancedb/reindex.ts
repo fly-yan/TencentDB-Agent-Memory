@@ -27,6 +27,7 @@ export async function reindexTables(
   embedFn: (text: string) => Promise<Float32Array>,
   onProgress: ((done: number, total: number, layer: "L1" | "L0") => void) | undefined,
   canContinue: () => boolean,
+  retry: <T>(label: string, fn: () => Promise<T>) => Promise<T> = (_label, fn) => fn(),
 ): Promise<LanceReindexResult> {
   let l1Count = 0;
   let l0Count = 0;
@@ -62,10 +63,12 @@ export async function reindexTables(
       }
       // Update ONLY the vector column conditioned on unchanged text so
       // concurrent upsert/delete writes are never overwritten with a stale snapshot.
-      const res = await table.update({
-        where: `${idField} = ${lit(id)} AND ${textField} = ${lit(text)}`,
-        values: { vector },
-      });
+      const res = await retry(`reindex(${layer}:${id})`, () =>
+        table.update({
+          where: `${idField} = ${lit(id)} AND ${textField} = ${lit(text)}`,
+          values: { vector },
+        }),
+      );
       if (res.rowsUpdated > 0) {
         done++;
       } else if ((await table.countRows(`${idField} = ${lit(id)}`)) > 0) {

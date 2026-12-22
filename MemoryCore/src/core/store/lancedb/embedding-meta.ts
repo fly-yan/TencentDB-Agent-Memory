@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { Table } from "@lancedb/lancedb";
 import type { StoreLogger } from "../types.js";
 
 const TAG = "[lancedb-store]";
 const META_FILE = "embedding_meta.json";
+export const EMBEDDING_META_TABLE = "_memory_meta";
+const EMBEDDING_META_KEY = "embedding";
 
 /** Persisted description of the embedding space used for this dataset. */
 export interface LanceEmbeddingMeta {
@@ -14,21 +17,55 @@ export interface LanceEmbeddingMeta {
   pendingReason?: string;
 }
 
+/** Parse the JSON payload stored in `_memory_meta` / `embedding_meta.json`. */
+export function parseLanceEmbeddingMeta(raw: string): LanceEmbeddingMeta | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<LanceEmbeddingMeta> | null;
+    if (!parsed || typeof parsed.dimensions !== "number") return null;
+    return {
+      provider: typeof parsed.provider === "string" ? parsed.provider : undefined,
+      model: typeof parsed.model === "string" ? parsed.model : undefined,
+      dimensions: parsed.dimensions,
+      pendingReindex: parsed.pendingReindex === true ? true : undefined,
+      pendingReason: typeof parsed.pendingReason === "string" ? parsed.pendingReason : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface LanceEmbeddingMetaStoreOptions {
+  uri: string;
+  isRemote: boolean;
+  logger?: StoreLogger;
+  /** The `_memory_meta` table, once initialized. */
+  getTable: () => Table | undefined;
+  /** Retry transient LanceDB commit conflicts around metadata writes. */
+  retry: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
+}
+
 /**
- * Reads/writes the local embedding metadata file (`embedding_meta.json`).
+ * Reads/writes the embedding metadata.
  *
- * Separated from LanceMemoryStore so embedding-space reconciliation and the
- * `pendingReindex` flag transitions live in one place. In-memory cache mirrors
- * the last persisted payload for cheap synchronous `hasPendingReindex()` checks.
+ * The canonical store is the `_memory_meta` table so object-storage datasets
+ * keep their metadata without a local filesystem. Local datasets also mirror
+ * the payload to `embedding_meta.json` for backwards compatibility, and read
+ * it as a legacy fallback when the table has no entry yet.
  */
 export class LanceEmbeddingMetaStore {
   private readonly uri: string;
+  private readonly isRemote: boolean;
   private readonly logger?: StoreLogger;
+  private readonly getTable: () => Table | undefined;
+  private readonly retry: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
   private cached: LanceEmbeddingMeta | null = null;
 
-  constructor(opts: { uri: string; logger?: StoreLogger }) {
+  constructor(opts: LanceEmbeddingMetaStoreOptions) {
     this.uri = opts.uri;
+    this.isRemote = opts.isRemote;
     this.logger = opts.logger;
+    this.getTable = opts.getTable;
+    this.retry = opts.retry;
   }
 
   /** Forget the in-memory snapshot (close / failed init). */
@@ -40,43 +77,83 @@ export class LanceEmbeddingMetaStore {
     return path.join(this.uri, META_FILE);
   }
 
-  private _readDisk(): LanceEmbeddingMeta | null {
+  private _readLocalFile(): LanceEmbeddingMeta | null {
     try {
-      const raw = fs.readFileSync(this._path(), "utf8");
-      const parsed = JSON.parse(raw) as Partial<LanceEmbeddingMeta> | null;
-      if (!parsed || typeof parsed.dimensions !== "number") return null;
-      return {
-        provider: typeof parsed.provider === "string" ? parsed.provider : undefined,
-        model: typeof parsed.model === "string" ? parsed.model : undefined,
-        dimensions: parsed.dimensions,
-        pendingReindex: parsed.pendingReindex === true ? true : undefined,
-        pendingReason: typeof parsed.pendingReason === "string" ? parsed.pendingReason : undefined,
-      };
+      return parseLanceEmbeddingMeta(fs.readFileSync(this._path(), "utf8"));
     } catch {
       return null;
     }
   }
 
   async read(): Promise<LanceEmbeddingMeta | null> {
-    const parsed = this._readDisk();
-    this.cached = parsed;
-    return parsed;
+    const table = this.getTable();
+    if (table) {
+      try {
+        const rows = await table
+          .query()
+          .where(`key = '${EMBEDDING_META_KEY}'`)
+          .limit(1)
+          .toArray();
+        if (rows.length > 0) {
+          const payload = rows[0].payload;
+          const parsed = parseLanceEmbeddingMeta(typeof payload === "string" ? payload : "");
+          if (parsed) {
+            this.cached = parsed;
+            return parsed;
+          }
+        }
+      } catch (err) {
+        this.logger?.warn?.(
+          `${TAG} failed to read embedding metadata table: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    // Backward compatibility: migrate legacy local embedding_meta.json into `_memory_meta`.
+    if (!this.isRemote) {
+      const legacy = this._readLocalFile();
+      if (legacy) {
+        this.cached = legacy;
+        return legacy;
+      }
+    }
+    this.cached = null;
+    return null;
   }
 
   async write(meta: LanceEmbeddingMeta): Promise<void> {
-    try {
-      fs.writeFileSync(this._path(), JSON.stringify(meta), "utf8");
-      this.cached = { ...meta };
-    } catch (err) {
-      this.logger?.warn?.(
-        `${TAG} failed to persist embedding metadata: ${err instanceof Error ? err.message : String(err)}`,
-      );
+    this.cached = { ...meta };
+    const serialized = JSON.stringify(meta);
+    const table = this.getTable();
+    if (table) {
+      try {
+        await this.retry("_writeEmbeddingMeta", () =>
+          table
+            .mergeInsert("key")
+            .whenMatchedUpdateAll()
+            .whenNotMatchedInsertAll()
+            .execute([{ key: EMBEDDING_META_KEY, payload: serialized }]),
+        );
+      } catch (err) {
+        this.logger?.warn?.(
+          `${TAG} failed to persist embedding metadata to table: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    // Keep local JSON mirror for backward compatibility with existing local tooling/tests.
+    if (!this.isRemote) {
+      try {
+        fs.writeFileSync(this._path(), serialized, "utf8");
+      } catch (err) {
+        this.logger?.warn?.(
+          `${TAG} failed to persist embedding metadata: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   }
 
   hasPending(): boolean {
     if (this.cached !== null) return this.cached.pendingReindex === true;
-    return this._readDisk()?.pendingReindex === true;
+    return !this.isRemote && this._readLocalFile()?.pendingReindex === true;
   }
 
   async clearPending(): Promise<void> {

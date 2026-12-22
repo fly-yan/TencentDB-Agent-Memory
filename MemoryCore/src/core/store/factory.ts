@@ -19,6 +19,11 @@ import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
 import { MongoMemoryStore } from "./mongodb/memory-store.js";
 import { getSharedMongoClientPool } from "./mongodb/client-pool.js";
 import { LanceMemoryStore } from "./lancedb/memory-store.js";
+import {
+  isRemoteLanceUri,
+  resolveLanceConnectionConfig,
+  sanitizeLanceUri,
+} from "./lancedb/uri.js";
 import { readMongoEnvConfig } from "../../utils/env-config.js";
 import { createEmbeddingService, NoopEmbeddingService } from "./embedding.js";
 import type { EmbeddingService } from "./embedding.js";
@@ -146,11 +151,20 @@ export function createStoreBundle(
       const dims = !config.embedding.enabled || config.embedding.provider === "none"
         ? 0
         : config.embedding.dimensions;
-      const dbPath = path.join(options.dataDir, "lance");
-      const store = new LanceMemoryStore({ uri: dbPath, dimensions: dims, logger });
+      const lanceConn = resolveLanceConnectionConfig(config.lancedb);
+      const dbUri = lanceConn.baseUri ?? path.join(options.dataDir, "lance");
+      const remote = isRemoteLanceUri(dbUri);
+      const safeUri = sanitizeLanceUri(dbUri);
+      const store = new LanceMemoryStore({
+        uri: dbUri,
+        dimensions: dims,
+        storageOptions: lanceConn.storageOptions,
+        readConsistencyIntervalMs: lanceConn.readConsistencyIntervalMs,
+        logger,
+      });
 
       logger?.debug?.(
-        `${TAG} Store created: backend=lancedb, dbPath=${dbPath}, dimensions=${dims}, ` +
+        `${TAG} Store created: backend=lancedb, uri=${safeUri}, remote=${remote}, dimensions=${dims}, ` +
         `embedding=${embeddingService ? "enabled" : "disabled"}`,
       );
 
@@ -158,10 +172,16 @@ export function createStoreBundle(
         store,
         embedding: embeddingService as unknown as IEmbeddingService,
         bm25Encoder,
-        storeSnapshot: {
-          type: "lancedb",
-          lancedbPath: path.relative(options.dataDir, dbPath),
-        },
+        storeSnapshot: remote
+          ? {
+              type: "lancedb",
+              lancedbUri: safeUri,
+              ...(lanceConn.safeEndpoint ? { lancedbEndpoint: lanceConn.safeEndpoint } : {}),
+            }
+          : {
+              type: "lancedb",
+              lancedbPath: path.relative(options.dataDir, dbUri),
+            },
       };
     }
 

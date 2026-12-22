@@ -693,7 +693,6 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
     embedFn: (text: string) => Promise<Float32Array>,
     onProgress?: (done: number, total: number, layer: "L1" | "L0") => void,
   ): Promise<{ l1Count: number; l0Count: number }>;
-
   /**
    * Whether a persistent store still has pending reindex work after
    * `reindexAll` returned (e.g. concurrent writes landed during the pass).
