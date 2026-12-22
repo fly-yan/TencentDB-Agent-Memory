@@ -269,6 +269,7 @@ memory:
 
 > **对象存储部署注意事项**：
 > - **多节点写入**：Embedded + S3 推荐**单写多读**或按 `service_id` 粘性路由到固定节点；虽然写路径已内置 Commit Conflict 指数退避重试，但高频多节点并发写仍会产生重试开销，且底层 S3 / MinIO 需支持 Conditional Put（`If-None-Match`）。
+> - **Profile 首次创建**：LanceDB 不强制 profile 主键唯一，首次创建 profile 不保证跨节点互斥；多副本部署必须按租户（`service_id`）粘性路由到固定节点，避免并发首次写入产生重复行。
 > - **表维护**：Embedded 模式无后台压缩线程，建议在低峰期由单节点定期调用 `store.optimize({ cleanupOlderThanDays })` 合并小文件、清理旧版本并增量刷新 FTS 索引。
 
 #### K8s 部署

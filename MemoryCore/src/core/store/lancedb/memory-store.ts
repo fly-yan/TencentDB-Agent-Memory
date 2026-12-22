@@ -1163,13 +1163,21 @@ export class LanceMemoryStore implements IMemoryStore {
       }
 
       // Optimistic lock (same contract as Mongo / TCVDB):
-      // - Records with `baselineVersion` use LanceDB's single-transaction conditional
-      //   `table.update({ where: "id = ... AND version = baseline", values })` + forced
-      //   `checkoutLatest()` on retry, so two independent connections/processes racing
-      //   on the same baseline version cannot silently overwrite each other.
-      // - If the row does not exist yet, fall back to insert-only
-      //   `mergeInsert("id").whenNotMatchedInsertAll()` (never overwriting an existing row).
-      // - Records without `baselineVersion` keep unconditional upsert semantics.
+      // - Existing rows: a `baselineVersion` write is a single-row atomic CAS via
+      //   `table.update({ where: "id = ... AND version = baseline", values })`, with
+      //   `checkoutLatest()` forced before each retry. For a unique id, only one
+      //   independent connection/process racing on the same baseline can win.
+      // - First-time creation: if the conditional update matches nothing and the id is
+      //   still absent after refresh, fall back to insert-only
+      //   `mergeInsert("id").whenNotMatchedInsertAll()`. Because LanceDB does not enforce
+      //   a unique primary-key constraint, this does not guarantee cross-node mutual
+      //   exclusion: concurrent first inserts can both see no row and commit, yielding
+      //   duplicate rows.
+      // - Locked records are committed one by one (one transaction per record), not as
+      //   an atomic batch: a failure on a later record does not roll back earlier
+      //   committed records.
+      // - Records without `baselineVersion` are still batch-upserted in one
+      //   `mergeInsert` transaction.
       const table = this.profiles;
       const locked = records.filter((r) => r.baselineVersion !== undefined);
       const unlocked = records.filter((r) => r.baselineVersion === undefined);
@@ -1183,6 +1191,11 @@ export class LanceMemoryStore implements IMemoryStore {
               where: `id = ${lit(r.id)} AND version = ${r.baselineVersion}`,
               values: updateValues as Record<string, string | number>,
             });
+            if (res.rowsUpdated > 1) {
+              this.logger?.warn?.(
+                `${TAG} syncProfiles updated ${res.rowsUpdated} rows for id=${r.id} baseline=${r.baselineVersion}; duplicate profile rows exist`,
+              );
+            }
             if (res.rowsUpdated > 0) {
               return;
             }
