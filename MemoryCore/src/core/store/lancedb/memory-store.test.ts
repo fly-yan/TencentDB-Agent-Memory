@@ -1077,3 +1077,253 @@ describe("LanceMemoryStore concurrent safety & pending reindex", () => {
     expect(internalPool.size).toBe(0);
   });
 });
+
+describe("LanceMemoryStore optimize & automatic maintenance", () => {
+  async function waitFor(cond: () => boolean, timeoutMs = 4000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error("waitFor timed out");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("manual optimize supports pure index-fold (epoch cutoff) and runs against real LanceDB tables", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 3, autoOptimize: { enabled: false } });
+    await store.init();
+    const ts = new Date().toISOString();
+    await store.upsertL1(l1("a", ts, { content: "alpha" }), new Float32Array([1, 0, 0]));
+    await store.upsertL0({ ...l0("m1", ts, 1, { messageText: "hello" }) }, new Float32Array([1, 0, 0]));
+
+    // Real native run: indexFoldOnly must succeed and keep all rows intact.
+    const real = await store.optimize({ indexFoldOnly: true, targets: ["L1", "L0"] });
+    expect(real.failedTables).toEqual([]);
+    expect(real.optimizedTables).toEqual(expect.arrayContaining(["l1_records", "l0_conversations"]));
+    expect(await store.countL1()).toBe(1);
+    expect(await store.countL0()).toBe(1);
+
+    const internals = store as unknown as { l1: lance.Table; l0: lance.Table; profiles: lance.Table };
+    const l1Spy = vi.spyOn(internals.l1, "optimize").mockResolvedValue({} as never);
+    const l0Spy = vi.spyOn(internals.l0, "optimize").mockResolvedValue({} as never);
+    const profSpy = vi.spyOn(internals.profiles, "optimize").mockResolvedValue({} as never);
+
+    try {
+      // indexFoldOnly overrides cleanupOlderThanDays and always uses epoch cutoff.
+      await store.optimize({ indexFoldOnly: true, cleanupOlderThanDays: 0, targets: ["L1"] });
+      expect(l1Spy).toHaveBeenCalledTimes(1);
+      expect(l1Spy.mock.calls[0][0]).toEqual({ cleanupOlderThan: new Date(0) });
+      expect(l0Spy).not.toHaveBeenCalled();
+      expect(profSpy).not.toHaveBeenCalled();
+
+      // Explicit cleanupOlderThanDays: 0 (without indexFoldOnly) means cutoff = now.
+      l1Spy.mockClear();
+      const before = Date.now();
+      await store.optimize({ cleanupOlderThanDays: 0 });
+      expect(l1Spy).toHaveBeenCalledTimes(1);
+      expect(l0Spy).toHaveBeenCalledTimes(1);
+      expect(profSpy).toHaveBeenCalledTimes(1);
+      const cutoff = (l1Spy.mock.calls[0][0] as { cleanupOlderThan: Date }).cleanupOlderThan.getTime();
+      expect(cutoff).toBeGreaterThanOrEqual(before);
+      expect(cutoff).toBeLessThanOrEqual(Date.now());
+    } finally {
+      store.close();
+    }
+  });
+
+  it("auto maintenance can be disabled with autoOptimize.enabled = false", async () => {
+    const store = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 3,
+      autoOptimize: { enabled: false, afterWrites: 1, intervalMs: 20 },
+    });
+    await store.init();
+    const spy = vi.spyOn(store, "optimize");
+    try {
+      await store.upsertL1(l1("a", new Date().toISOString()), new Float32Array([1, 0, 0]));
+      await sleep(100);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("write-threshold triggers background index fold only after threshold and never prunes", async () => {
+    const store = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 3,
+      autoOptimize: { afterWrites: 3, minIntervalMs: 0, intervalMs: 0, retryDelayMs: 200 },
+    });
+    await store.init();
+    const spy = vi.spyOn(store, "optimize").mockResolvedValue({
+      optimizedTables: ["l1_records", "l0_conversations"], failedTables: [],
+    });
+    try {
+      const ts = new Date().toISOString();
+      await store.upsertL1(l1("a", ts), new Float32Array([1, 0, 0]));
+      await store.upsertL1(l1("b", ts), new Float32Array([1, 0, 0]));
+      await sleep(60);
+      expect(spy).not.toHaveBeenCalled();
+
+      await store.upsertL1(l1("c", ts), new Float32Array([1, 0, 0]));
+      await waitFor(() => spy.mock.calls.length === 1);
+      expect(spy.mock.calls[0][0]).toEqual({ indexFoldOnly: true, targets: ["L1", "L0"] });
+
+      // After close, no further background runs happen.
+      await waitFor(() => !(store as unknown as { autoMaintenance?: { inFlight: boolean } }).autoMaintenance?.inFlight);
+      store.close();
+      const countAtClose = spy.mock.calls.length;
+      await sleep(100);
+      expect(spy.mock.calls.length).toBe(countAtClose);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("re-arms unfulfilled work after a failed fold and retries via backoff timer", async () => {
+    const store = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 3,
+      autoOptimize: { afterWrites: 2, minIntervalMs: 0, intervalMs: 0, retryDelayMs: 60 },
+    });
+    await store.init();
+    let calls = 0;
+    const spy = vi.spyOn(store, "optimize").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return { optimizedTables: [], failedTables: ["l1_records"] };
+      return { optimizedTables: ["l1_records", "l0_conversations"], failedTables: [] };
+    });
+    try {
+      const ts = new Date().toISOString();
+      await store.upsertL1(l1("a", ts), new Float32Array([1, 0, 0]));
+      await store.upsertL1(l1("b", ts), new Float32Array([1, 0, 0]));
+
+      // Attempt 1 fails; retry fires from backoff timer without needing new writes.
+      await waitFor(() => calls >= 2);
+      await sleep(120);
+      expect(calls).toBe(2);
+
+      // After recovery, baseline is aligned again: next 2 writes trigger one new fold.
+      await store.upsertL1(l1("c", ts), new Float32Array([1, 0, 0]));
+      await store.upsertL1(l1("d", ts), new Float32Array([1, 0, 0]));
+      await waitFor(() => calls >= 3);
+      expect(calls).toBe(3);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("periodic timer pass covers low-write tenants and only prunes when cleanupOlderThanDays is set", async () => {
+    const store = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 3,
+      autoOptimize: { afterWrites: 1000, minIntervalMs: 0, intervalMs: 50, retryDelayMs: 50 },
+    });
+    await store.init();
+    const spy = vi.spyOn(store, "optimize").mockResolvedValue({
+      optimizedTables: ["l1_records"], failedTables: [],
+    });
+    try {
+      await store.upsertL1(l1("a", new Date().toISOString()), new Float32Array([1, 0, 0]));
+      await waitFor(() => spy.mock.calls.length >= 1);
+      expect(spy.mock.calls[0][0]).toEqual({ indexFoldOnly: true, targets: ["L1", "L0"] });
+
+      // No further writes → idle timer ticks are skipped.
+      await sleep(60);
+      const settledCount = spy.mock.calls.length;
+      await sleep(200);
+      expect(spy.mock.calls.length).toBe(settledCount);
+    } finally {
+      store.close();
+    }
+
+    const storePrune = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 3,
+      autoOptimize: { afterWrites: 1000, minIntervalMs: 0, intervalMs: 50, cleanupOlderThanDays: 7 },
+    });
+    await storePrune.init();
+    const pruneSpy = vi.spyOn(storePrune, "optimize").mockResolvedValue({
+      optimizedTables: ["l1_records"], failedTables: [],
+    });
+    try {
+      await storePrune.upsertL1(l1("a", new Date().toISOString()), new Float32Array([1, 0, 0]));
+      await waitFor(() => pruneSpy.mock.calls.length >= 1);
+      expect(pruneSpy.mock.calls[0][0]).toEqual({ cleanupOlderThanDays: 7, targets: ["L1", "L0"] });
+    } finally {
+      storePrune.close();
+    }
+  });
+
+  it("coalesces concurrent/burst writes while a fold is in flight and respects cooldown", async () => {
+    const store = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 3,
+      autoOptimize: { afterWrites: 1, minIntervalMs: 300, intervalMs: 0, retryDelayMs: 100 },
+    });
+    await store.init();
+    let release!: () => void;
+    const firstGate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    const spy = vi.spyOn(store, "optimize").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) await firstGate;
+      return { optimizedTables: ["l1_records"], failedTables: [] };
+    });
+    try {
+      const ts = new Date().toISOString();
+      await store.upsertL1(l1("a", ts), new Float32Array([1, 0, 0]));
+      await waitFor(() => calls === 1);
+
+      // Writes arriving while fold is in-flight must not start overlapping runs.
+      await store.upsertL1(l1("b", ts), new Float32Array([1, 0, 0]));
+      await store.upsertL1(l1("c", ts), new Float32Array([1, 0, 0]));
+      expect(calls).toBe(1);
+
+      release();
+      await sleep(80);
+      // Still inside minIntervalMs cooldown → coalesced, not run immediately.
+      expect(calls).toBe(1);
+
+      // After cooldown, follow-up timer catches the writes that landed during fold.
+      await waitFor(() => calls === 2, 4000);
+      expect(spy.mock.calls[1][0]).toEqual({ indexFoldOnly: true, targets: ["L1", "L0"] });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("LanceAutoMaintenance folds startup unindexed backlog and defers while reindex is running", async () => {
+    const { LanceAutoMaintenance } = await import("./maintenance.js");
+    const fakeTable = {
+      listIndices: async () => [{ name: "l1_fts", indexType: "FTS", columns: ["fts_text"] }],
+      indexStats: async () => ({ numUnindexedRows: 5, numIndexedRows: 5, indexType: "FTS" }),
+    } as unknown as lance.Table;
+
+    let reindexing = true;
+    let writeGen = 0;
+    const optimizeSpy = vi.fn(async (_opts?: unknown) => ({ optimizedTables: ["l1_records"], failedTables: [] }));
+    const scheduler = new LanceAutoMaintenance({
+      config: { afterWrites: 5, intervalMs: 0, minIntervalMs: 0, retryDelayMs: 50 },
+      getWriteGeneration: () => writeGen,
+      canRun: () => true,
+      isReindexing: () => reindexing,
+      runOptimize: optimizeSpy,
+      getHotTables: () => [["l1_records", fakeTable]],
+    });
+    scheduler.start();
+    try {
+      await sleep(40);
+      expect(optimizeSpy).not.toHaveBeenCalled();
+
+      // Now reindex finishes → deferred startup catch-up (5 unindexed rows) runs on its retry wake-up.
+      reindexing = false;
+      writeGen = 5;
+      await waitFor(() => optimizeSpy.mock.calls.length === 1);
+      expect(optimizeSpy.mock.calls[0][0]).toEqual({ indexFoldOnly: true, targets: ["L1", "L0"] });
+      await sleep(100);
+      expect(optimizeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      scheduler.stop();
+    }
+  });
+});

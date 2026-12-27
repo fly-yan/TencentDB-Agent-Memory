@@ -70,6 +70,16 @@ import {
 } from "./rows.js";
 import { LanceEmbeddingMetaStore } from "./embedding-meta.js";
 import { reindexTables } from "./reindex.js";
+import {
+  type LanceAutoOptimizeOptions,
+  type LanceOptimizeOptions,
+  type LanceOptimizeResult,
+  type LanceOptimizeTable,
+  LanceAutoMaintenance,
+  optimizeLanceTables,
+} from "./maintenance.js";
+
+export type { LanceAutoOptimizeOptions, LanceOptimizeOptions, LanceOptimizeResult } from "./maintenance.js";
 
 const TAG = "[lancedb-store]";
 const L1_TABLE = "l1_records";
@@ -83,6 +93,12 @@ export interface LanceMemoryStoreOptions {
   /** Embedding dimensions; 0 → keyword-only mode (no vector column). */
   dimensions: number;
   logger?: StoreLogger;
+  /**
+   * Automatic background maintenance (index fold + fragment compaction on local
+   * L1/L0 tables). Enabled by default; never prunes old versions unless
+   * `cleanupOlderThanDays` is explicitly configured for periodic timer passes.
+   */
+  autoOptimize?: LanceAutoOptimizeOptions;
 }
 
 export class LanceMemoryStore implements IMemoryStore {
@@ -107,6 +123,9 @@ export class LanceMemoryStore implements IMemoryStore {
   private l0WriteQueue: Promise<void> = Promise.resolve();
   /** Monotonic counter bumped on every L0/L1 write committed through this instance. */
   private writeGeneration = 0;
+  private readonly autoOptimizeOptions?: LanceAutoOptimizeOptions;
+  private autoMaintenance?: LanceAutoMaintenance;
+  private reindexInFlight = false;
 
   constructor(opts: LanceMemoryStoreOptions) {
     this.uri = opts.uri;
@@ -114,6 +133,7 @@ export class LanceMemoryStore implements IMemoryStore {
     this.logger = opts.logger;
     this.vecReady = this.dimensions > 0;
     this.embeddingMeta = new LanceEmbeddingMetaStore({ uri: this.uri, logger: this.logger });
+    this.autoOptimizeOptions = opts.autoOptimize;
   }
 
   // ── Lifecycle ────────────────────────────────────────────
@@ -199,6 +219,24 @@ export class LanceMemoryStore implements IMemoryStore {
     const l1Fts = await this._ensureFtsIndex(this.l1, FTS_COLUMN);
     const l0Fts = await this._ensureFtsIndex(this.l0, FTS_COLUMN);
     this.ftsAvailable = l1Fts && l0Fts;
+
+    // Start automatic maintenance only once init fully succeeded.
+    this.autoMaintenance?.stop();
+    if (this.autoOptimizeOptions?.enabled !== false) {
+      this.autoMaintenance = new LanceAutoMaintenance({
+        config: this.autoOptimizeOptions,
+        logger: this.logger,
+        getWriteGeneration: () => this.writeGeneration,
+        canRun: () => Boolean(this.conn) && !this.degraded && !this.hasPendingReindex(),
+        isReindexing: () => this.reindexInFlight,
+        runOptimize: (opts) => this.optimize(opts),
+        getHotTables: () => [
+          [L1_TABLE, this.l1],
+          [L0_TABLE, this.l0],
+        ],
+      });
+      this.autoMaintenance.start();
+    }
     return { needsReindex: embedding.needsReindex, reason: embedding.reason };
   }
 
@@ -458,9 +496,17 @@ export class LanceMemoryStore implements IMemoryStore {
     this.degraded = false;
     this.embeddingInfo = undefined;
     this.embeddingMeta.reset();
+    this.autoMaintenance?.stop();
+    this.autoMaintenance = undefined;
+    this.reindexInFlight = false;
   }
 
   // ── Shared helpers ───────────────────────────────────────
+
+  private _noteDataModification(): void {
+    this.writeGeneration += 1;
+    this.autoMaintenance?.noteWrite();
+  }
 
   private async _upsertRow(table: Table | undefined, idField: string, id: string, row: Row): Promise<boolean> {
     if (!table || this.degraded) return false;
@@ -471,7 +517,7 @@ export class LanceMemoryStore implements IMemoryStore {
         .whenMatchedUpdateAll()
         .whenNotMatchedInsertAll()
         .execute([row]);
-      this.writeGeneration += 1;
+      this._noteDataModification();
       return true;
     } catch (err) {
       this.logger?.warn?.(`${TAG} upsert failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -498,7 +544,7 @@ export class LanceMemoryStore implements IMemoryStore {
       if (before === 0) return false;
       await this.l1.delete(w);
       const after = await this.l1.countRows(w);
-      if (after < before) this.writeGeneration += 1;
+      if (after < before) this._noteDataModification();
       return after < before;
     } catch { return false; }
   }
@@ -511,7 +557,7 @@ export class LanceMemoryStore implements IMemoryStore {
     const iso = isoSql ? ` AND ${isoSql}` : "";
     try {
       await this.l1.delete(`record_id IN (${ids})${iso}`);
-      this.writeGeneration += 1;
+      this._noteDataModification();
       return true;
     } catch { return false; }
   }
@@ -533,7 +579,7 @@ export class LanceMemoryStore implements IMemoryStore {
       }
       await this.l1.delete(expiredWhere);
       const deleted = total - (await this.l1.countRows());
-      if (deleted > 0) this.writeGeneration += 1;
+      if (deleted > 0) this._noteDataModification();
       return deleted;
     } catch { return 0; }
   }
@@ -645,7 +691,7 @@ export class LanceMemoryStore implements IMemoryStore {
         where: `record_id = ${lit(recordId)}`,
         values: { vector: Array.from(embedding) },
       });
-      if (res.rowsUpdated > 0) this.writeGeneration += 1;
+      if (res.rowsUpdated > 0) this._noteDataModification();
       return res.rowsUpdated > 0;
     } catch (err) {
       this.logger?.warn?.(
@@ -681,7 +727,7 @@ export class LanceMemoryStore implements IMemoryStore {
 
       try {
         await this.l0.add(records.map((r) => buildL0Row(r, undefined, this.vecReady)));
-        this.writeGeneration += 1;
+        this._noteDataModification();
         return records.length;
       } catch (err) {
         this.logger?.warn?.(
@@ -703,7 +749,7 @@ export class LanceMemoryStore implements IMemoryStore {
       if (before === 0) return false;
       await this.l0.delete(w);
       const after = await this.l0.countRows(w);
-      if (after < before) this.writeGeneration += 1;
+      if (after < before) this._noteDataModification();
       return after < before;
     } catch { return false; }
   }
@@ -725,7 +771,7 @@ export class LanceMemoryStore implements IMemoryStore {
       }
       await this.l0.delete(expiredWhere);
       const deleted = total - (await this.l0.countRows());
-      if (deleted > 0) this.writeGeneration += 1;
+      if (deleted > 0) this._noteDataModification();
       return deleted;
     } catch { return 0; }
   }
@@ -942,6 +988,30 @@ export class LanceMemoryStore implements IMemoryStore {
     });
   }
 
+  // ── Maintenance ──────────────────────────────────────────
+
+  /**
+   * Run LanceDB maintenance (fragment compaction + incremental index fold +
+   * optional version pruning).
+   *
+   * With `indexFoldOnly: true`, passes an epoch cleanup cutoff so old versions
+   * are never pruned (and prune cannot fail and block index folding). Without
+   * arguments LanceDB's default 7-day retention window applies.
+   */
+  async optimize(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
+    if (!this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
+    const all: Array<[LanceOptimizeTable, string, Table | undefined]> = [
+      ["L1", L1_TABLE, this.l1],
+      ["L0", L0_TABLE, this.l0],
+      ["profiles", PROFILE_TABLE, this.profiles],
+    ];
+    const filtered = options?.targets
+      ? all.filter(([label]) => options.targets!.includes(label))
+      : all;
+    const tables = filtered.map(([, name, table]) => [name, table] as [string, Table | undefined]);
+    return optimizeLanceTables(tables, options, undefined, this.logger);
+  }
+
   // ── Reindex ──────────────────────────────────────────────
 
   async reindexAll(
@@ -950,27 +1020,32 @@ export class LanceMemoryStore implements IMemoryStore {
   ): Promise<{ l1Count: number; l0Count: number }> {
     if (!this.conn || !this.vecReady || this.degraded) return { l1Count: 0, l0Count: 0 };
 
-    const generationBefore = this.writeGeneration;
-    const result = await reindexTables(
-      [
-        { table: this.l1, idField: "record_id", textField: "content", layer: "L1" },
-        { table: this.l0, idField: "record_id", textField: "message_text", layer: "L0" },
-      ],
-      embedFn,
-      onProgress,
-      () => Boolean(this.conn) && !this.degraded,
-    );
-    if (!result.interrupted && this.conn && !this.degraded) {
-      if (this.writeGeneration !== generationBefore) {
-        // A write landed after the snapshot, or rewrote a row after its vector
-        // update (e.g. a metadata-only upsert or an unembedded insert). Keep
-        // pendingReindex set so a follow-up pass can refresh it.
-        await this.embeddingMeta.markPending("concurrent writes during reindex", this.dimensions);
-      } else {
-        await this.embeddingMeta.clearPending();
+    this.reindexInFlight = true;
+    try {
+      const generationBefore = this.writeGeneration;
+      const result = await reindexTables(
+        [
+          { table: this.l1, idField: "record_id", textField: "content", layer: "L1" },
+          { table: this.l0, idField: "record_id", textField: "message_text", layer: "L0" },
+        ],
+        embedFn,
+        onProgress,
+        () => Boolean(this.conn) && !this.degraded,
+      );
+      if (!result.interrupted && this.conn && !this.degraded) {
+        if (this.writeGeneration !== generationBefore) {
+          // A write landed after the snapshot, or rewrote a row after its vector
+          // update (e.g. a metadata-only upsert or an unembedded insert). Keep
+          // pendingReindex set so a follow-up pass can refresh it.
+          await this.embeddingMeta.markPending("concurrent writes during reindex", this.dimensions);
+        } else {
+          await this.embeddingMeta.clearPending();
+        }
       }
+      return { l1Count: result.l1Count, l0Count: result.l0Count };
+    } finally {
+      this.reindexInFlight = false;
     }
-    return { l1Count: result.l1Count, l0Count: result.l0Count };
   }
 
   // ── Optional v2 pagination ───────────────────────────────
@@ -1021,7 +1096,7 @@ export class LanceMemoryStore implements IMemoryStore {
       const before = await this.l0.countRows(w);
       await this.l0.delete(w);
       const deleted = before - (await this.l0.countRows(w));
-      if (deleted > 0) this.writeGeneration += 1;
+      if (deleted > 0) this._noteDataModification();
       return deleted;
     } catch { return 0; }
   }
@@ -1040,13 +1115,13 @@ export class LanceMemoryStore implements IMemoryStore {
         const before = await this.l0.countRows(w);
         await this.l0.delete(w);
         l0Deleted = before - (await this.l0.countRows(w));
-        if (l0Deleted > 0) this.writeGeneration += 1;
+        if (l0Deleted > 0) this._noteDataModification();
       }
       if (this.l1) {
         const before = await this.l1.countRows(w);
         await this.l1.delete(w);
         l1Deleted = before - (await this.l1.countRows(w));
-        if (l1Deleted > 0) this.writeGeneration += 1;
+        if (l1Deleted > 0) this._noteDataModification();
       }
       if (this.profiles) {
         const before = await this.profiles.countRows(w);
