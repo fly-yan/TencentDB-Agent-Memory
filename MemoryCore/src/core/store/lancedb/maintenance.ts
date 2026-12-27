@@ -77,6 +77,7 @@ export async function optimizeLanceTables(
   options: LanceOptimizeOptions | undefined,
   retry: <T>(label: string, fn: () => Promise<T>) => Promise<T> = (_label, fn) => fn(),
   logger?: StoreLogger,
+  shouldContinue?: () => boolean,
 ): Promise<LanceOptimizeResult> {
   const optimizedTables: string[] = [];
   const failedTables: string[] = [];
@@ -89,6 +90,7 @@ export async function optimizeLanceTables(
   }
 
   for (const [name, table] of tables) {
+    if (shouldContinue && !shouldContinue()) break;
     if (!table) continue;
     try {
       await retry(`optimize(${name})`, () =>
@@ -136,14 +138,28 @@ export class LanceAutoMaintenance {
   private readonly intervalMs: number;
   private readonly cleanupOlderThanDays?: number;
   private readonly retryDelayMs: number;
-  private readonly timer: ManagedTimer;
+  /** Retries ONLY non-periodic work (startup catch-up + write-threshold folds); never prunes. */
+  private readonly retryTimer: ManagedTimer;
+  /** Periodic fallback timer; the ONLY timer allowed to pass cleanupOlderThanDays. */
+  private readonly intervalTimer: ManagedTimer;
 
   private started = false;
   private stopped = false;
   private inFlight = false;
+  private drainingRetries = false;
   private lastRunStartedAt = 0;
   private baselineGen = 0;
   private lastCompletedGen = 0;
+
+  // Explicit pending tasks — never inferred solely from writeGeneration.
+  private startupPending = false;
+  private startupNextAttemptAt = 0;
+  private startupBackoffStep = 0;
+  private writePending = false;
+  private writeNextAttemptAt = 0;
+  private writeBackoffStep = 0;
+
+  private currentPass: Promise<void> | null = null;
 
   constructor(private readonly deps: LanceAutoMaintenanceDeps) {
     const cfg = deps.config ?? {};
@@ -155,7 +171,8 @@ export class LanceAutoMaintenance {
         ? cfg.cleanupOlderThanDays
         : undefined;
     this.retryDelayMs = Math.max(10, cfg.retryDelayMs ?? 30_000);
-    this.timer = new ManagedTimer("lance-auto-optimize", () => this.stopped);
+    this.retryTimer = new ManagedTimer("lance-auto-optimize-retry", () => this.stopped);
+    this.intervalTimer = new ManagedTimer("lance-auto-optimize-interval", () => this.stopped);
   }
 
   start(): void {
@@ -163,42 +180,87 @@ export class LanceAutoMaintenance {
     this.started = true;
     this.baselineGen = this.deps.getWriteGeneration();
     this.lastCompletedGen = this.baselineGen;
-    if (this.intervalMs > 0) this.armWakeUp(this.intervalMs, false);
-    void this.runStartupCatchUp();
+    this.startupPending = true;
+    this.startupNextAttemptAt = Date.now();
+    this.armIntervalTimer();
+    void this.runDueRetries();
   }
 
   stop(): void {
     this.stopped = true;
-    this.timer.cancel();
+    this.retryTimer.cancel();
+    this.intervalTimer.cancel();
+  }
+
+  /** Resolves once no automatic pass is still executing. */
+  async waitForIdle(): Promise<void> {
+    while (this.currentPass) {
+      await this.currentPass;
+    }
+  }
+
+  /** Wake deferred work immediately when reindex state changes (e.g. pendingReindex cleared). */
+  notifyReindexSettled(): void {
+    if (this.stopped || !this.started) return;
+    const now = Date.now();
+    if (this.startupPending) this.startupNextAttemptAt = Math.min(this.startupNextAttemptAt, now);
+    if (this.writePending) this.writeNextAttemptAt = Math.min(this.writeNextAttemptAt, now);
+    this.scheduleRetryWakeUp();
+    void this.runDueRetries();
   }
 
   /** Called after each committed write; only schedules work in the background. */
   noteWrite(): void {
     if (this.stopped || !this.started || this.inFlight) return;
+    if (this.writePending) {
+      this.scheduleRetryWakeUp();
+      void this.runDueRetries();
+      return;
+    }
     if (this.deps.getWriteGeneration() - this.baselineGen < this.afterWrites) return;
 
-    if (!this.deps.canRun() || this.deps.isReindexing()) {
-      this.armWakeUp(this.retryDelayMs, true);
-      return;
-    }
-    const remainingCooldown = this.remainingCooldownMs();
-    if (remainingCooldown > 0) {
-      this.armWakeUp(remainingCooldown, true);
-      return;
-    }
-    void this.runPass("write-threshold", { indexFoldOnly: true, targets: ["L1", "L0"] });
+    this.writePending = true;
+    this.writeBackoffStep = 0;
+    this.writeNextAttemptAt = this.computeInitialWriteAttemptAt();
+    this.scheduleRetryWakeUp();
+    void this.runDueRetries();
   }
 
-  private armWakeUp(delayMs: number, onlyAdvance: boolean): void {
-    if (this.stopped) return;
-    const cb = () => {
+  private computeInitialWriteAttemptAt(): number {
+    if (!this.deps.canRun() || this.deps.isReindexing()) {
+      return Date.now() + this.retryDelayMs;
+    }
+    return Date.now() + this.remainingCooldownMs();
+  }
+
+  /** Exponential backoff (base retryDelayMs, up to 32x, capped at 5 min). */
+  private backoffDelay(step: number): number {
+    const exp = Math.min(Math.max(0, step - 1), 5);
+    return Math.min(this.retryDelayMs * 2 ** exp, Math.max(this.retryDelayMs, 5 * 60_000));
+  }
+
+  private armIntervalTimer(): void {
+    if (this.stopped || this.intervalMs <= 0) return;
+    this.intervalTimer.schedule(this.intervalMs, () => {
       if (this.stopped) return;
-      if (this.intervalMs > 0) this.armWakeUp(this.intervalMs, false);
-      void this.runTimerPass();
-    };
-    const ms = Math.max(0, delayMs);
-    if (onlyAdvance) this.timer.tryAdvanceTo(Date.now() + ms, cb);
-    else this.timer.schedule(ms, cb);
+      this.armIntervalTimer();
+      void this.runIntervalPass();
+    });
+  }
+
+  private scheduleRetryWakeUp(): void {
+    if (this.stopped || !this.started) return;
+    const due: number[] = [];
+    if (this.startupPending) due.push(this.startupNextAttemptAt);
+    if (this.writePending) due.push(this.writeNextAttemptAt);
+    if (due.length === 0) {
+      this.retryTimer.cancel();
+      return;
+    }
+    const nextAt = Math.max(Date.now(), Math.min(...due));
+    this.retryTimer.tryAdvanceTo(nextAt, () => {
+      void this.runDueRetries();
+    });
   }
 
   private remainingCooldownMs(): number {
@@ -207,20 +269,15 @@ export class LanceAutoMaintenance {
     return Math.max(0, this.minIntervalMs - elapsed);
   }
 
-  private async runTimerPass(): Promise<void> {
+  /** Periodic fallback pass — the only pass that may prune via cleanupOlderThanDays. */
+  private async runIntervalPass(): Promise<void> {
     if (this.stopped || this.inFlight) return;
-    if (!this.deps.canRun()) return;
-    if (this.deps.isReindexing()) {
-      this.armWakeUp(this.retryDelayMs, true);
-      return;
-    }
+    if (!this.deps.canRun() || this.deps.isReindexing()) return;
+    // Skip idle passes: nothing was written since the last completed fold.
     if (this.deps.getWriteGeneration() === this.lastCompletedGen) return;
+    // A recent pass already compacted/folded the tables; next tick can handle retention.
+    if (this.remainingCooldownMs() > 0) return;
 
-    const cooldown = this.remainingCooldownMs();
-    if (cooldown > 0) {
-      this.armWakeUp(cooldown, true);
-      return;
-    }
     await this.runPass(
       "interval",
       this.cleanupOlderThanDays !== undefined
@@ -229,15 +286,57 @@ export class LanceAutoMaintenance {
     );
   }
 
-  private async runStartupCatchUp(): Promise<void> {
-    if (this.stopped || this.inFlight) return;
+  private async runDueRetries(): Promise<void> {
+    if (this.stopped || !this.started || this.drainingRetries) return;
+    this.drainingRetries = true;
+    try {
+      while (!this.stopped && !this.inFlight) {
+        const now = Date.now();
+        if (this.startupPending && this.startupNextAttemptAt <= now) {
+          await this.runStartupCatchUpAttempt();
+          continue;
+        }
+        if (this.writePending && this.writeNextAttemptAt <= now) {
+          if (!this.deps.canRun() || this.deps.isReindexing()) {
+            // Keep retrying with backoff (no log spam, never prunes, survives stop()).
+            this.writeBackoffStep += 1;
+            this.writeNextAttemptAt = Date.now() + this.backoffDelay(this.writeBackoffStep);
+            continue;
+          }
+          const cooldown = this.remainingCooldownMs();
+          if (cooldown > 0) {
+            this.writeNextAttemptAt = Date.now() + cooldown;
+            continue;
+          }
+          this.writePending = false;
+          this.writeBackoffStep = 0;
+          const ok = await this.runPass("write-threshold", { indexFoldOnly: true, targets: ["L1", "L0"] });
+          if (!ok && !this.stopped) {
+            this.writePending = true;
+            this.writeBackoffStep = 1;
+            this.writeNextAttemptAt = Date.now() + this.backoffDelay(this.writeBackoffStep);
+          }
+          continue;
+        }
+        break;
+      }
+    } finally {
+      this.drainingRetries = false;
+      this.scheduleRetryWakeUp();
+    }
+  }
+
+  private async runStartupCatchUpAttempt(): Promise<void> {
+    if (this.stopped) return;
     if (!this.deps.canRun() || this.deps.isReindexing()) {
-      this.armWakeUp(this.retryDelayMs, true);
+      this.startupBackoffStep += 1;
+      this.startupNextAttemptAt = Date.now() + this.backoffDelay(this.startupBackoffStep);
       return;
     }
     try {
       let unindexed = 0;
       for (const [, table] of this.deps.getHotTables()) {
+        if (this.stopped) return;
         if (!table) continue;
         const indices = await table.listIndices();
         const ftsIndices = indices.filter((i) => i.indexType.toLowerCase().includes("fts"));
@@ -246,47 +345,79 @@ export class LanceAutoMaintenance {
           unindexed += stats?.numUnindexedRows ?? 0;
         }
       }
-      if (unindexed >= this.afterWrites) {
-        await this.runPass("startup-catch-up", { indexFoldOnly: true, targets: ["L1", "L0"] });
+      if (this.stopped) return;
+      if (unindexed < this.afterWrites) {
+        this.startupPending = false;
+        this.startupBackoffStep = 0;
+        return;
+      }
+      const ok = await this.runPass("startup-catch-up", { indexFoldOnly: true, targets: ["L1", "L0"] });
+      if (ok) {
+        this.startupPending = false;
+        this.startupBackoffStep = 0;
+      } else {
+        this.startupBackoffStep += 1;
+        this.startupNextAttemptAt = Date.now() + this.backoffDelay(this.startupBackoffStep);
       }
     } catch (err) {
+      // Transient indexStats failures retry with backoff instead of being lost.
       this.deps.logger?.debug?.(
-        `${TAG} startup unindexed-row check skipped: ${err instanceof Error ? err.message : String(err)}`,
+        `${TAG} startup unindexed-row check deferred: ${err instanceof Error ? err.message : String(err)}`,
       );
+      this.startupBackoffStep += 1;
+      this.startupNextAttemptAt = Date.now() + this.backoffDelay(this.startupBackoffStep);
     }
   }
 
-  private async runPass(reason: string, options: LanceOptimizeOptions): Promise<void> {
-    if (this.stopped || this.inFlight) return;
+  private runPass(reason: string, options: LanceOptimizeOptions): Promise<boolean> {
+    if (this.stopped || this.inFlight) return Promise.resolve(false);
     this.inFlight = true;
     const prevBaseline = this.baselineGen;
     const startGen = this.deps.getWriteGeneration();
     this.baselineGen = startGen;
     this.lastRunStartedAt = Date.now();
 
-    try {
-      const res = await this.deps.runOptimize(options);
-      if (res.failedTables.length === 0) {
-        this.lastCompletedGen = startGen;
-        this.deps.logger?.debug?.(
-          `${TAG} background maintenance completed (reason=${reason}, tables=${res.optimizedTables.join(",")})`,
-        );
-      } else {
+    const task = (async (): Promise<boolean> => {
+      try {
+        const res = await this.deps.runOptimize(options);
+        if (this.stopped) return false;
+        if (res.failedTables.length === 0) {
+          this.lastCompletedGen = startGen;
+          this.deps.logger?.debug?.(
+            `${TAG} background maintenance completed (reason=${reason}, tables=${res.optimizedTables.join(",")})`,
+          );
+          return true;
+        }
         this.baselineGen = prevBaseline;
         this.deps.logger?.warn?.(
           `${TAG} background maintenance incomplete (reason=${reason}, failed=${res.failedTables.join(",")}); will retry`,
         );
+        return false;
+      } catch (err) {
+        this.baselineGen = prevBaseline;
+        this.deps.logger?.warn?.(
+          `${TAG} background maintenance failed (reason=${reason}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return false;
       }
-    } catch (err) {
-      this.baselineGen = prevBaseline;
-      this.deps.logger?.warn?.(
-        `${TAG} background maintenance failed (reason=${reason}): ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
+    })();
+
+    const tracked = task.then((ok) => {
       this.inFlight = false;
-      if (!this.stopped && this.deps.getWriteGeneration() !== this.lastCompletedGen) {
-        this.armWakeUp(Math.max(this.retryDelayMs, this.remainingCooldownMs()), true);
+      this.currentPass = null;
+      // Cover writes that landed while this pass was running — even when the
+      // periodic timer is disabled. Follow-up folds never prune. Never runs after stop().
+      if (!this.stopped && this.deps.getWriteGeneration() !== startGen) {
+        const dueAt = Date.now() + Math.max(this.retryDelayMs, this.remainingCooldownMs());
+        this.writeNextAttemptAt = this.writePending
+          ? Math.min(this.writeNextAttemptAt, dueAt)
+          : dueAt;
+        this.writePending = true;
+        this.scheduleRetryWakeUp();
       }
-    }
+      return ok;
+    });
+    this.currentPass = tracked.then(() => undefined);
+    return tracked;
   }
 }

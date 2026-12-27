@@ -1707,7 +1707,7 @@ describe("LanceMemoryStore automatic maintenance (local & single-node S3)", () =
     } as unknown as lance.Table;
 
     let reindexing = true;
-    let writeGen = 0;
+    const writeGen = 0;
     const optimizeSpy = vi.fn(async (_opts?: unknown) => ({ optimizedTables: ["l1_records"], failedTables: [] }));
     const scheduler = new LanceAutoMaintenance({
       config: { afterWrites: 5, intervalMs: 0, minIntervalMs: 0, retryDelayMs: 50 },
@@ -1722,14 +1722,340 @@ describe("LanceMemoryStore automatic maintenance (local & single-node S3)", () =
       await sleep(40);
       expect(optimizeSpy).not.toHaveBeenCalled();
 
+      // Now reindex finishes (clears pendingReindex, without any new writeGeneration
+      // bump) → deferred startup catch-up (5 unindexed rows) still runs on wake-up.
       reindexing = false;
-      writeGen = 5;
       await waitFor(() => optimizeSpy.mock.calls.length === 1);
       expect(optimizeSpy.mock.calls[0][0]).toEqual({ indexFoldOnly: true, targets: ["L1", "L0"] });
       await sleep(100);
       expect(optimizeSpy).toHaveBeenCalledTimes(1);
     } finally {
       scheduler.stop();
+    }
+  });
+
+  it("never prunes on write-threshold deferral (in-flight, cooldown, failure retry) even with cleanupOlderThanDays set", async () => {
+    const { LanceAutoMaintenance } = await import("./maintenance.js");
+    const fakeTable = {
+      listIndices: async () => [{ name: "l1_fts", indexType: "FTS", columns: ["fts_text"] }],
+      indexStats: async () => ({ numUnindexedRows: 0, numIndexedRows: 10, indexType: "FTS" }),
+    } as unknown as lance.Table;
+
+    let writeGen = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let calls = 0;
+    const optimizeSpy = vi.fn(async (_opts?: unknown) => {
+      calls += 1;
+      if (calls === 1) await firstGate;
+      if (calls === 2) return { optimizedTables: [], failedTables: ["l1_records"] };
+      return { optimizedTables: ["l1_records", "l0_conversations"], failedTables: [] };
+    });
+    const scheduler = new LanceAutoMaintenance({
+      config: {
+        afterWrites: 2,
+        minIntervalMs: 120,
+        intervalMs: 0, // periodic timer disabled: NO prune call may ever happen here
+        cleanupOlderThanDays: 7,
+        retryDelayMs: 40,
+      },
+      getWriteGeneration: () => writeGen,
+      canRun: () => true,
+      isReindexing: () => false,
+      runOptimize: optimizeSpy,
+      getHotTables: () => [["l1_records", fakeTable]],
+    });
+    scheduler.start();
+    try {
+      await sleep(40);
+      expect(optimizeSpy).not.toHaveBeenCalled();
+
+      // 2 writes reach threshold → fold #1 starts and is held open.
+      writeGen = 2;
+      scheduler.noteWrite();
+      scheduler.noteWrite();
+      await waitFor(() => calls === 1);
+
+      // Writes land while fold #1 is in flight (follow-up deferred by cooldown).
+      writeGen = 4;
+      scheduler.noteWrite();
+      scheduler.noteWrite();
+      releaseFirst();
+
+      // Fold #2 (cooldown follow-up) fails once; fold #3 is its backoff retry.
+      await waitFor(() => calls >= 3);
+      await sleep(150);
+      expect(calls).toBe(3);
+
+      // 4. Also defer by cooldown from a fresh threshold crossing (not in-flight).
+      writeGen = 5;
+      scheduler.noteWrite();
+      writeGen = 6;
+      scheduler.noteWrite();
+      await waitFor(() => calls >= 4);
+      await sleep(50);
+      const total = calls;
+
+      for (let i = 0; i < optimizeSpy.mock.calls.length; i++) {
+        expect(optimizeSpy.mock.calls[i][0]).toEqual({ indexFoldOnly: true, targets: ["L1", "L0"] });
+      }
+      expect(total).toBe(4);
+
+      // stop() cancels every timer and blocks further runs.
+      scheduler.stop();
+      const t = scheduler as unknown as {
+        retryTimer: { pending: boolean };
+        intervalTimer: { pending: boolean };
+      };
+      expect(t.retryTimer.pending).toBe(false);
+      expect(t.intervalTimer.pending).toBe(false);
+      await sleep(150);
+      expect(calls).toBe(4);
+    } finally {
+      scheduler.stop();
+    }
+  });
+
+  it("runs deferred startup catch-up after a real reindexAll() clears pendingReindex without writeGen changes", async () => {
+    const dir = freshDir();
+    const ts = new Date().toISOString();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3, autoOptimize: { enabled: false } });
+    await s1.init({ provider: "openai", model: "m1" });
+    for (let i = 0; i < 4; i++) {
+      await s1.upsertL1(l1(`r${i}`, ts), new Float32Array([1, 0, 0]));
+    }
+    s1.close();
+    await s1.whenClosed();
+
+    const s2 = new LanceMemoryStore({
+      uri: dir,
+      dimensions: 3,
+      autoOptimize: { afterWrites: 4, minIntervalMs: 0, intervalMs: 0, retryDelayMs: 50 },
+    });
+    const spy = vi.spyOn(s2, "optimize");
+    try {
+      const initRes = await s2.init({ provider: "openai", model: "m2" });
+      expect(initRes.needsReindex).toBe(true);
+      expect(s2.hasPendingReindex()).toBe(true);
+
+      // Startup catch-up is deferred while pendingReindex blocks canRun().
+      await sleep(120);
+      expect(spy).not.toHaveBeenCalled();
+
+      const genBefore = (s2 as unknown as { writeGeneration: number }).writeGeneration;
+      const res = await s2.reindexAll(async () => new Float32Array([0, 1, 0]));
+      expect(res.l1Count).toBe(4);
+      expect(s2.hasPendingReindex()).toBe(false);
+      // No manual write-generation bump: reindexAll itself must wake catch-up.
+      expect((s2 as unknown as { writeGeneration: number }).writeGeneration).toBe(genBefore);
+
+      await waitFor(() => spy.mock.calls.length === 1);
+      expect(spy.mock.calls[0][0]).toEqual({ indexFoldOnly: true, targets: ["L1", "L0"] });
+      await sleep(150);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      s2.close();
+      await s2.whenClosed();
+    }
+  });
+
+  it("retries a failed startup catch-up without new writes and stops retrying after stop()", async () => {
+    const { LanceAutoMaintenance } = await import("./maintenance.js");
+    const fakeTable = {
+      listIndices: async () => [{ name: "l1_fts", indexType: "FTS", columns: ["fts_text"] }],
+      indexStats: async () => ({ numUnindexedRows: 5, numIndexedRows: 5, indexType: "FTS" }),
+    } as unknown as lance.Table;
+
+    const writeGen = 0; // never changes: startup catch-up is not driven by writeGeneration
+    let attempts = 0;
+    const optimizeSpy = vi.fn(async (_opts?: unknown) => {
+      attempts += 1;
+      if (attempts <= 2) return { optimizedTables: [], failedTables: ["l1_records"] };
+      return { optimizedTables: ["l1_records", "l0_conversations"], failedTables: [] };
+    });
+    const scheduler = new LanceAutoMaintenance({
+      config: { afterWrites: 5, intervalMs: 0, minIntervalMs: 0, retryDelayMs: 40 },
+      getWriteGeneration: () => writeGen,
+      canRun: () => true,
+      isReindexing: () => false,
+      runOptimize: optimizeSpy,
+      getHotTables: () => [["l1_records", fakeTable]],
+    });
+    scheduler.start();
+    try {
+      await waitFor(() => attempts >= 3);
+      expect(optimizeSpy.mock.calls[0][0]).toEqual({ indexFoldOnly: true, targets: ["L1", "L0"] });
+      // Settles after success — no endless retry loop once startup catch-up succeeds.
+      await sleep(120);
+      expect(attempts).toBe(3);
+      scheduler.stop();
+    } finally {
+      scheduler.stop();
+    }
+
+    // Persistent failure + stop() → no further retries after stop().
+    let failCalls = 0;
+    const failSpy = vi.fn(async () => {
+      failCalls += 1;
+      return { optimizedTables: [], failedTables: ["l1_records"] };
+    });
+    const s2 = new LanceAutoMaintenance({
+      config: { afterWrites: 5, intervalMs: 50, minIntervalMs: 0, retryDelayMs: 30 },
+      getWriteGeneration: () => writeGen,
+      canRun: () => true,
+      isReindexing: () => false,
+      runOptimize: failSpy,
+      getHotTables: () => [["l1_records", fakeTable]],
+    });
+    s2.start();
+    await waitFor(() => failCalls >= 2);
+    s2.stop();
+    const atStop = failCalls;
+    await sleep(200);
+    expect(failCalls).toBe(atStop);
+    const t = s2 as unknown as { retryTimer: { pending: boolean }; intervalTimer: { pending: boolean } };
+    expect(t.retryTimer.pending).toBe(false);
+    expect(t.intervalTimer.pending).toBe(false);
+  });
+
+  it("serializes reindexAll with an in-flight auto optimize pass via the maintenance gate", async () => {
+    const store = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 3,
+      // High threshold so our setup writes never trigger a background pass by themselves.
+      autoOptimize: { afterWrites: 1000, minIntervalMs: 0, intervalMs: 0, retryDelayMs: 30 },
+    });
+    const internals = store as unknown as {
+      l1: lance.Table;
+      autoMaintenance?: { runPass: (reason: string, opts: unknown) => Promise<boolean> };
+    };
+
+    try {
+      await store.init();
+      const ts = new Date().toISOString();
+      await store.upsertL1(l1("a", ts), new Float32Array([1, 0, 0]));
+      await store.upsertL1(l1("b", ts), new Float32Array([1, 0, 0]));
+
+      let releaseOptimize!: () => void;
+      const optimizeGate = new Promise<void>((resolve) => { releaseOptimize = resolve; });
+      const origL1Optimize = internals.l1.optimize.bind(internals.l1);
+      let l1OptimizeStarted = false;
+      let optimizeActive = false;
+      let overlap = false;
+      vi.spyOn(internals.l1, "optimize").mockImplementation(async (opts) => {
+        l1OptimizeStarted = true;
+        optimizeActive = true;
+        try {
+          await optimizeGate;
+          return await origL1Optimize(opts);
+        } finally {
+          optimizeActive = false;
+        }
+      });
+
+      // Start a real auto maintenance pass (blocks inside L1's table.optimize).
+      const autoPassPromise = internals.autoMaintenance!.runPass("write-threshold", {
+        indexFoldOnly: true,
+        targets: ["L1", "L0"],
+      });
+      await waitFor(() => l1OptimizeStarted);
+
+      let embedCalls = 0;
+      const reindexPromise = store.reindexAll(async () => {
+        if (optimizeActive) overlap = true;
+        embedCalls += 1;
+        return new Float32Array([0, 1, 0]);
+      });
+      await sleep(100);
+      // Reindex queued on the maintenance gate: no embedFn ran during auto optimize.
+      expect(embedCalls).toBe(0);
+
+      releaseOptimize();
+      const [autoOk, reindexRes] = await Promise.all([autoPassPromise, reindexPromise]);
+      expect(autoOk).toBe(true);
+      expect(reindexRes.l1Count).toBe(2);
+      expect(embedCalls).toBe(2);
+      expect(overlap).toBe(false);
+    } finally {
+      store.close();
+      await store.whenClosed();
+    }
+  });
+
+  it("close() during an in-flight optimize drains before conn.close() and leaves no timers or rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => { unhandled.push(err); };
+    process.on("unhandledRejection", onUnhandled);
+
+    const store = new LanceMemoryStore({
+      uri: freshDir(),
+      dimensions: 3,
+      // Keep timers armed (long interval) without firing during the test.
+      autoOptimize: { afterWrites: 1000, minIntervalMs: 0, intervalMs: 60_000, retryDelayMs: 30 },
+    });
+    const internals = store as unknown as {
+      l1: lance.Table;
+      l0: lance.Table;
+      conn: lance.Connection;
+      autoMaintenance?: {
+        retryTimer: { pending: boolean };
+        intervalTimer: { pending: boolean };
+        stopped: boolean;
+      };
+    };
+
+    try {
+      await store.init();
+      const ts = new Date().toISOString();
+      await store.upsertL1(l1("a", ts), new Float32Array([1, 0, 0]));
+
+      const events: string[] = [];
+      let releaseCloseGate!: () => void;
+      const closeGate = new Promise<void>((resolve) => { releaseCloseGate = resolve; });
+      const origL1Optimize = internals.l1.optimize.bind(internals.l1);
+      vi.spyOn(internals.l1, "optimize").mockImplementation(async (opts) => {
+        events.push("l1-start");
+        try {
+          await closeGate;
+          return await origL1Optimize(opts);
+        } finally {
+          events.push("l1-end");
+        }
+      });
+      const origL0Optimize = internals.l0.optimize.bind(internals.l0);
+      vi.spyOn(internals.l0, "optimize").mockImplementation(async (opts) => {
+        events.push("l0-opt");
+        return origL0Optimize(opts);
+      });
+      const conn = internals.conn;
+      const origConnClose = conn.close.bind(conn);
+      vi.spyOn(conn, "close").mockImplementation(() => {
+        events.push("conn-close");
+        return origConnClose();
+      });
+
+      const maintRef = internals.autoMaintenance!;
+      expect(maintRef.intervalTimer.pending).toBe(true);
+
+      const optPromise = store.optimize({ indexFoldOnly: true, targets: ["L1", "L0"] });
+      await waitFor(() => events.includes("l1-start"));
+
+      store.close(); // sync signature: returns immediately while optimize is still running
+      expect(events).not.toContain("conn-close");
+      expect(maintRef.stopped).toBe(true);
+      expect(maintRef.retryTimer.pending).toBe(false);
+      expect(maintRef.intervalTimer.pending).toBe(false);
+
+      releaseCloseGate();
+      await optPromise;
+      await store.whenClosed();
+
+      expect(events).toEqual(["l1-start", "l1-end", "conn-close"]);
+      expect(unhandled).toEqual([]);
+    } finally {
+      store.close();
+      await store.whenClosed();
+      process.off("unhandledRejection", onUnhandled);
     }
   });
 });

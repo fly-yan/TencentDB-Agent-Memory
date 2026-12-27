@@ -141,6 +141,10 @@ export class LanceMemoryStore implements IMemoryStore {
   private readonly autoOptimizeOptions?: LanceAutoOptimizeOptions;
   private autoMaintenance?: LanceAutoMaintenance;
   private reindexInFlight = false;
+  /** Single-process gate serializing optimize() (manual & auto) and reindexAll(). */
+  private maintenanceQueue: Promise<void> = Promise.resolve();
+  private closing = false;
+  private closePromise?: Promise<void>;
 
   constructor(opts: LanceMemoryStoreOptions) {
     this.uri = opts.uri;
@@ -247,6 +251,12 @@ export class LanceMemoryStore implements IMemoryStore {
     }
   }
 
+  private _withMaintenanceGate<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.maintenanceQueue.then(fn, fn);
+    this.maintenanceQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
   init(providerInfo?: EmbeddingProviderInfo): MaybePromise<StoreInitResult> {
     if (!this.initPromise) {
       this.embeddingInfo = providerInfo;
@@ -277,6 +287,8 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   private async _init(): Promise<StoreInitResult> {
+    if (this.closePromise) await this.closePromise;
+    this.closing = false;
     this.degraded = false;
     const { lance } = await this._loadDeps();
     if (!this.isRemote) {
@@ -325,7 +337,7 @@ export class LanceMemoryStore implements IMemoryStore {
         config: this.autoOptimizeOptions,
         logger: this.logger,
         getWriteGeneration: () => this.writeGeneration,
-        canRun: () => Boolean(this.conn) && !this.degraded && !this.hasPendingReindex(),
+        canRun: () => !this.closing && Boolean(this.conn) && !this.degraded && !this.hasPendingReindex(),
         isReindexing: () => this.reindexInFlight,
         runOptimize: (opts) => this.optimize(opts),
         getHotTables: () => [
@@ -663,43 +675,46 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   close(): void {
-    try {
-      this.conn?.close();
-    } catch { /* already closed */ }
+    if (this.closing) return;
+    this.closing = true;
+    // Stop timers and block new auto passes synchronously.
+    this.autoMaintenance?.stop();
+    const maintenance = this.autoMaintenance;
+    const connToClose = this.conn;
+    // Snapshot the maintenance gate synchronously: closing=true prevents any new
+    // optimize/reindex tasks from enqueuing after this point, so awaiting this
+    // barrier drains everything that was already queued or running. close() never
+    // waits on the gate itself, avoiding lock-wait cycles.
+    const barrier = this.maintenanceQueue;
+    // Detach handles synchronously so new operations on this instance stop immediately
+    // (preserving sync close() semantics). In-flight optimize/reindex tasks hold local
+    // Table references and connToClose stays open until the drain barrier completes.
     this.conn = undefined;
     this.l1 = undefined;
     this.l0 = undefined;
     this.profiles = undefined;
     this.metaTable = undefined;
-    this.embeddingMeta.reset();
-    // Allow the same instance to be re-initialized after close().
     this.initPromise = undefined;
     this.ftsAvailable = false;
-    this.degraded = false;
     this.embeddingInfo = undefined;
-    this.autoMaintenance?.stop();
-    this.autoMaintenance = undefined;
-    this.reindexInFlight = false;
+    this.embeddingMeta.reset();
+    const drain = (async (): Promise<void> => {
+      try {
+        await Promise.all([maintenance?.waitForIdle(), barrier]);
+      } catch { /* background drain never rejects */ }
+      try {
+        connToClose?.close();
+      } catch { /* already closed */ }
+      this.autoMaintenance = undefined;
+      this.reindexInFlight = false;
+      this.closing = false;
+    })();
+    this.closePromise = drain;
   }
 
-  /**
-   * Run LanceDB table maintenance (compaction + old-version cleanup + incremental
-   * FTS/vector index refresh). Automatically scheduled by default for single-node
-   * deployments (local or S3); `indexFoldOnly` runs compaction/index fold without pruning.
-   */
-  async optimize(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
-    if (!this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
-    const all: Array<[LanceOptimizeTable, string, Table | undefined]> = [
-      ["L1", L1_TABLE, this.l1],
-      ["L0", L0_TABLE, this.l0],
-      ["profiles", PROFILE_TABLE, this.profiles],
-      ["meta", EMBEDDING_META_TABLE, this.metaTable],
-    ];
-    const filtered = options?.targets
-      ? all.filter(([label]) => options.targets!.includes(label))
-      : all;
-    const tables = filtered.map(([, name, table]) => [name, table] as [string, Table | undefined]);
-    return optimizeLanceTables(tables, options, (label, fn) => this._withCommitRetry(label, fn), this.logger);
+  /** Await background close() drain (used by tests and graceful shutdown). */
+  async whenClosed(): Promise<void> {
+    await this.closePromise;
   }
 
   // ── Shared helpers ───────────────────────────────────────
@@ -1270,15 +1285,63 @@ export class LanceMemoryStore implements IMemoryStore {
     });
   }
 
+  // ── Maintenance ──────────────────────────────────────────
+
+  /**
+   * Run LanceDB maintenance (fragment compaction + incremental index fold +
+   * optional version pruning). Automatically scheduled by default for single-node
+   * deployments (local or S3); `indexFoldOnly` runs compaction/index fold without pruning.
+   */
+  async optimize(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
+    if (this.closing || !this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
+    // Single outer gate acquisition; _optimizeUnlocked never re-enters the gate.
+    return this._withMaintenanceGate(() => this._optimizeUnlocked(options));
+  }
+
+  private async _optimizeUnlocked(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
+    if (this.closing || !this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
+    const all: Array<[LanceOptimizeTable, string, Table | undefined]> = [
+      ["L1", L1_TABLE, this.l1],
+      ["L0", L0_TABLE, this.l0],
+      ["profiles", PROFILE_TABLE, this.profiles],
+      ["meta", EMBEDDING_META_TABLE, this.metaTable],
+    ];
+    const filtered = options?.targets
+      ? all.filter(([label]) => options.targets!.includes(label))
+      : all;
+    const tables = filtered.map(([, name, table]) => [name, table] as [string, Table | undefined]);
+    return optimizeLanceTables(
+      tables,
+      options,
+      (label, fn) => this._withCommitRetry(label, fn),
+      this.logger,
+      () => !this.closing && !this.degraded,
+    );
+  }
+
   // ── Reindex ──────────────────────────────────────────────
 
   async reindexAll(
     embedFn: (text: string) => Promise<Float32Array>,
     onProgress?: (done: number, total: number, layer: "L1" | "L0") => void,
   ): Promise<{ l1Count: number; l0Count: number }> {
-    if (!this.conn || !this.vecReady || this.degraded) return { l1Count: 0, l0Count: 0 };
+    if (this.closing || !this.conn || !this.vecReady || this.degraded) return { l1Count: 0, l0Count: 0 };
 
     this.reindexInFlight = true;
+    try {
+      // Serialize with auto/manual optimize under the single maintenance gate.
+      return await this._withMaintenanceGate(() => this._reindexAllInner(embedFn, onProgress));
+    } finally {
+      this.reindexInFlight = false;
+      this.autoMaintenance?.notifyReindexSettled();
+    }
+  }
+
+  private async _reindexAllInner(
+    embedFn: (text: string) => Promise<Float32Array>,
+    onProgress?: (done: number, total: number, layer: "L1" | "L0") => void,
+  ): Promise<{ l1Count: number; l0Count: number }> {
+    if (this.closing || !this.conn || this.degraded) return { l1Count: 0, l0Count: 0 };
     try {
       const generationBefore = this.writeGeneration;
       const result = await reindexTables(
@@ -1288,10 +1351,10 @@ export class LanceMemoryStore implements IMemoryStore {
         ],
         embedFn,
         onProgress,
-        () => Boolean(this.conn) && !this.degraded,
+        () => !this.closing && Boolean(this.conn) && !this.degraded,
         <T>(label: string, fn: () => Promise<T>) => this._withCommitRetry(label, fn),
       );
-      if (!result.interrupted && this.conn && !this.degraded) {
+      if (!result.interrupted && !this.closing && this.conn && !this.degraded) {
         if (this.writeGeneration !== generationBefore) {
           // A write landed after the snapshot, or rewrote a row after its vector
           // update. Even when every snapshot row updated, the pass may have
@@ -1302,8 +1365,9 @@ export class LanceMemoryStore implements IMemoryStore {
         }
       }
       return { l1Count: result.l1Count, l0Count: result.l0Count };
-    } finally {
-      this.reindexInFlight = false;
+    } catch (err) {
+      this.logger?.warn?.(`${TAG} reindexAll failed: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
     }
   }
 
