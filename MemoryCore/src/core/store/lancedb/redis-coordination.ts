@@ -80,7 +80,7 @@ export interface RedisLikeClient {
   set(...args: Array<string | number>): Promise<unknown>;
   eval(script: string, numKeys: number, ...args: Array<string | number>): Promise<unknown>;
   publish(channel: string, message: string): Promise<number>;
-  duplicate(): RedisLikeClient;
+  duplicate(opts?: { enableOfflineQueue?: boolean }): RedisLikeClient;
   on(event: string, listener: (...args: Array<unknown>) => void): unknown;
   subscribe(channel: string): Promise<unknown>;
   unsubscribe(channel?: string): Promise<unknown>;
@@ -203,9 +203,54 @@ export class LanceRedisCoordinator {
       }) as unknown as RedlockLike;
     }
 
-    if (this.options.pubsub !== false) {
-      await this.startSubscriptionsInternal();
+    // Wait for the owned command client to become ready so the very first lock
+    // call does not race the initial connection and get misclassified as redis-error.
+    if (this.ownsClient) {
+      await this.waitForReady(3000);
     }
+
+    if (this.options.pubsub !== false) {
+      try {
+        await this.startSubscriptionsInternal();
+      } catch (err) {
+        // Pub/Sub degradation must not disable lock coordination.
+        this.logger?.warn?.(
+          `${TAG} Pub/Sub subscription unavailable; change notices degraded to readConsistencyInterval polling: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        try { this.subClient?.disconnect?.(); } catch { /* ignore */ }
+        this.subClient = undefined;
+      }
+    }
+  }
+
+  private async waitForReady(timeoutMs: number): Promise<void> {
+    const c = this.client as unknown as {
+      status?: string;
+      once?: (event: string, cb: (...args: unknown[]) => void) => void;
+      removeListener?: (event: string, cb: (...args: unknown[]) => void) => void;
+    };
+    if (!c || typeof c.status !== "string" || c.status === "ready") return;
+    if (typeof c.once !== "function") return;
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onReady = () => { cleanup(); resolve(); };
+      const onError = (err: unknown) => { cleanup(); reject(err instanceof Error ? err : new Error(String(err))); };
+      const onEnd = () => { cleanup(); reject(new Error("Redis connection closed before ready")); };
+      function cleanup(): void {
+        if (timer) clearTimeout(timer);
+        c.removeListener?.("ready", onReady);
+        c.removeListener?.("error", onError);
+        c.removeListener?.("end", onEnd);
+      }
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`Redis connection not ready within ${timeoutMs}ms (status=${c.status ?? "unknown"})`));
+      }, timeoutMs);
+      timer.unref?.();
+      c.once?.("ready", onReady);
+      c.once?.("error", onError);
+      c.once?.("end", onEnd);
+    });
   }
 
   /**
@@ -322,7 +367,9 @@ export class LanceRedisCoordinator {
   private async startSubscriptionsInternal(): Promise<void> {
     if (!this.client) return;
     // Dedicated duplicate() connection: never run SUBSCRIBE on command/lock client.
-    this.subClient = this.client.duplicate();
+    // Subscriber queues commands until its own connection is ready (unlike the
+    // fail-fast lock client which disables the offline queue).
+    this.subClient = this.client.duplicate({ enableOfflineQueue: true });
     this.subClient.on("error", this.onClientError);
     this.subClient.on("message", (...args: Array<unknown>) => {
       const channel = String(args[0] ?? "");

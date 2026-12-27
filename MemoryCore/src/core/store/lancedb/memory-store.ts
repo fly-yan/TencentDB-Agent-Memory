@@ -418,15 +418,21 @@ export class LanceMemoryStore implements IMemoryStore {
         logger: this.logger,
         client: this.clusterClient,
       });
+      coord.onChangeNotice(() => this._scheduleRemoteRefresh());
       try {
-        coord.onChangeNotice(() => this._scheduleRemoteRefresh());
         await coord.init();
         this.clusterCoord = coord;
       } catch (err) {
-        await coord.close().catch(() => undefined);
-        if (this.clusterOptions?.failureMode === "fail") throw err;
+        if (this.clusterOptions?.failureMode === "fail") {
+          await coord.close().catch(() => undefined);
+          throw err;
+        }
+        // Keep the coordinator even when Redis is unreachable at startup: locks
+        // report redis-error (maintenance stays fail-closed instead of running
+        // bare, writes bypass to DB CAS), and ioredis reconnects in the background.
+        this.clusterCoord = coord;
         this.logger?.warn?.(
-          `${TAG} cluster Redis coordination failed to initialize; falling back to DB-level OCC/CAS: ${err instanceof Error ? err.message : String(err)}`,
+          `${TAG} cluster Redis coordination unavailable at init; maintenance stays fail-closed and write locks fall back to DB CAS until Redis reconnects: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }

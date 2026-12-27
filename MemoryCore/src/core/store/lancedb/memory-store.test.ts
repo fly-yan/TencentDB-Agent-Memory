@@ -2987,7 +2987,7 @@ class FakeRedisClient {
     return Promise.resolve(0);
   }
 
-  duplicate(): FakeRedisClient {
+  duplicate(_opts?: { enableOfflineQueue?: boolean }): FakeRedisClient {
     return new FakeRedisClient(this.server);
   }
 
@@ -3253,4 +3253,129 @@ describe("LanceRedisCoordinator & cluster store integration", () => {
     // Close is idempotent.
     await coord.close();
   });
+});
+
+const REDIS_TEST_URL = process.env.REDIS_TEST_URL;
+
+describe.skipIf(!REDIS_TEST_URL)("LanceRedisCoordinator real Redis integration", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("real Redlock Lua locks, Pub/Sub delivery on duplicate connection, and redis-error classification", async () => {
+    const { LanceRedisCoordinator } = await import("./redis-coordination.js");
+    const redisUrl = REDIS_TEST_URL!;
+    const prefix = `it:${Date.now()}`;
+    const opts = {
+      enabled: true, redisUrl, keyPrefix: prefix, pubsub: true,
+      refreshDebounceMs: 20, publishThrottleMs: 10, lockWaitMs: 200,
+    };
+    const c1 = new LanceRedisCoordinator({ uri: "s3://real-redis-test/dataset", options: opts });
+    const c2 = new LanceRedisCoordinator({ uri: "s3://real-redis-test/dataset", options: opts });
+    await Promise.all([c1.init(), c2.init()]);
+    try {
+      let nested: unknown;
+      const r1 = await c1.runExclusive("profiles", { ttlMs: 5000, waitMs: 0 }, async () => {
+        nested = await c2.runExclusive("profiles", { ttlMs: 5000, waitMs: 0 }, async () => "should-not-run");
+        return "real-redis-ok";
+      });
+      expect(r1).toEqual({ ran: true, value: "real-redis-ok" });
+      expect(nested).toEqual({ ran: false, reason: "contention" });
+
+      const r2 = await c2.runExclusive("profiles", { ttlMs: 5000, waitMs: 0 }, async () => "after-release");
+      expect(r2).toEqual({ ran: true, value: "after-release" });
+
+      const got2: number[] = [];
+      let selfGot = 0;
+      c2.onChangeNotice((g) => got2.push(g));
+      c1.onChangeNotice(() => { selfGot += 1; });
+      c1.publishChange(77);
+      const deadline = Date.now() + 3000;
+      while (got2.length === 0 && Date.now() < deadline) await sleep(20);
+      expect(got2).toEqual([77]);
+      expect(selfGot).toBe(0);
+    } finally {
+      await c1.close();
+      await c2.close();
+    }
+
+    // Unreachable Redis: fail-closed with redis-error classification.
+    const cDown = new LanceRedisCoordinator({
+      uri: "s3://real-redis-test/dataset",
+      options: { enabled: true, redisUrl: "redis://127.0.0.1:1/0", keyPrefix: prefix, pubsub: false, lockWaitMs: 0 },
+    });
+    try { await cDown.init(); } catch { /* connection is lazy for command-only client */ }
+    try {
+      const rDown = await cDown.runExclusive("maint", { waitMs: 0 }, async () => "never");
+      expect(rDown.ran).toBe(false);
+      if (!rDown.ran) expect(rDown.reason).toBe("redis-error");
+    } finally {
+      await cDown.close();
+    }
+  });
+
+  it.skipIf(!process.env.LANCEDB_S3_TEST_URI)(
+    "real S3 + real Redis: two store instances prevent duplicate profile first-insert and single-flight maintenance",
+    async () => {
+      const baseUri = process.env.LANCEDB_S3_TEST_URI!;
+      const runUri = joinLanceUri(baseUri, `it-real-redis-${Date.now()}`);
+      const resolved = resolveLanceConnectionConfig({ uri: runUri });
+      const prefix = `it:s3:${Date.now()}`;
+      const mk = () => new LanceMemoryStore({
+        uri: runUri,
+        dimensions: 4,
+        storageOptions: resolved.storageOptions,
+        readConsistencyIntervalMs: resolved.readConsistencyIntervalMs,
+        cluster: {
+          enabled: true, redisUrl: REDIS_TEST_URL!, keyPrefix: prefix,
+          lockProfiles: true, lockWaitMs: 5000, pubsub: true,
+          refreshDebounceMs: 20, publishThrottleMs: 10,
+        },
+      });
+      const s1 = mk();
+      const s2 = mk();
+      try {
+        await Promise.all([
+          s1.init({ provider: "openai", model: "test-real-redis" }),
+          s2.init({ provider: "openai", model: "test-real-redis" }),
+        ]);
+        const rec = (content: string) => ({
+          id: "real-redis-first", type: "l2" as const, filename: "p.md",
+          content, contentMd5: content, teamId: "t1", agentId: "a1", userId: "u1",
+          version: 1, createdAtMs: 1, updatedAtMs: 1,
+        });
+        const outcomes = await Promise.allSettled([
+          s1.syncProfiles([{ ...rec("s1-a"), baselineVersion: 0 }]),
+          s2.syncProfiles([{ ...rec("s2-a"), baselineVersion: 0 }]),
+          s1.syncProfiles([{ ...rec("s1-b"), baselineVersion: 0 }]),
+          s2.syncProfiles([{ ...rec("s2-b"), baselineVersion: 0 }]),
+        ]);
+        expect(outcomes.some((o) => o.status === "fulfilled")).toBe(true);
+        const profiles = await s1.queryProfiles({ pathPrefix: "p.md" });
+        expect(profiles.filter((p) => p.id === "real-redis-first")).toHaveLength(1);
+
+        // Separate coordinator acts as another cluster node holding the global maintenance lock.
+        const { LanceRedisCoordinator } = await import("./redis-coordination.js");
+        const holder = new LanceRedisCoordinator({
+          uri: runUri,
+          options: { enabled: true, redisUrl: REDIS_TEST_URL!, keyPrefix: prefix, pubsub: false },
+        });
+        await holder.init();
+        try {
+          await holder.runExclusive("maint", { ttlMs: 5000, waitMs: 0 }, async () => {
+            const skipped = await s2.optimize();
+            expect(skipped.skipped).toBe(true);
+            expect(skipped.optimizedTables).toEqual([]);
+          });
+          const res = await s1.optimize({ indexFoldOnly: true, targets: ["L1", "L0"] });
+          expect(res.failedTables).toEqual([]);
+          expect(res.skipped).toBeUndefined();
+          expect(res.optimizedTables).toEqual(expect.arrayContaining(["l1_records", "l0_conversations"]));
+        } finally {
+          await holder.close();
+        }
+      } finally {
+        s1.close();
+        s2.close();
+      }
+    },
+  );
 });
