@@ -872,6 +872,179 @@ describe("LanceMemoryStore concurrent safety & pending reindex", () => {
     s2.close();
   });
 
+  it("reindexAll keeps pendingReindex when a metadata-only upsert lands after a row was refreshed", async () => {
+    const dir = freshDir();
+    const ts = new Date().toISOString();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    const r1 = l1("r1", ts, { content: "old-1" });
+    const r2 = l1("r2", ts, { content: "old-2" });
+    await s1.upsertL1(r1, new Float32Array([1, 0, 0]));
+    await s1.upsertL1(r2, new Float32Array([1, 0, 0]));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info = await s2.init({ provider: "openai", model: "m2" });
+    expect(info.needsReindex).toBe(true);
+
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+    const reindexPromise = s2.reindexAll(async () => {
+      calls += 1;
+      if (calls === 2) {
+        enteredResolve();
+        await gate;
+      }
+      return new Float32Array([0, 1, 0]);
+    });
+
+    await entered;
+    // r1 (or whichever row was embedded first) is already refreshed by this pass.
+    // A pure metadata-only upsert (text unchanged, no embedding) leaves the text
+    // predicate untouched and would slip past rowsUpdated === 0 without a write
+    // generation counter.
+    const refreshed = await s2.queryL1Records();
+    expect(refreshed).toHaveLength(2);
+    await s2.upsertL1({ ...r1, priority: 99, scene_name: "meta-only-update" });
+    release();
+
+    const res = await reindexPromise;
+    expect(res.l1Count).toBe(2);
+    const viaInterface: IMemoryStore = s2;
+    expect(viaInterface.hasPendingReindex?.()).toBe(true);
+    expect(s2.hasPendingReindex()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8")).pendingReindex).toBe(true);
+
+    const res2 = await s2.reindexAll(async () => new Float32Array([0, 1, 0]));
+    expect(res2.l1Count).toBe(2);
+    expect(s2.hasPendingReindex()).toBe(false);
+    s2.close();
+  });
+
+  it("reindexAll keeps pendingReindex when an already-refreshed row is rewritten after its vector update", async () => {
+    const dir = freshDir();
+    const ts = new Date().toISOString();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    const r1 = l1("r1", ts, { content: "old-1" });
+    const r2 = l1("r2", ts, { content: "old-2" });
+    await s1.upsertL1(r1, new Float32Array([1, 0, 0]));
+    await s1.upsertL1(r2, new Float32Array([1, 0, 0]));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info = await s2.init({ provider: "openai", model: "m2" });
+    expect(info.needsReindex).toBe(true);
+
+    let calls = 0;
+    let firstText = "";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+    const reindexPromise = s2.reindexAll(async (text) => {
+      calls += 1;
+      if (calls === 1) firstText = text;
+      if (calls === 2) {
+        enteredResolve();
+        await gate;
+      }
+      return new Float32Array([0, 1, 0]);
+    });
+
+    await entered;
+    // r1 has already been refreshed by the pass, so its text can change after
+    // the update without producing rowsUpdated === 0.
+    const refreshed = firstText === r1.content ? r1 : r2;
+    await s2.upsertL1({ ...refreshed, content: `rewritten-${refreshed.id}` });
+    release();
+
+    const res = await reindexPromise;
+    expect(res.l1Count).toBe(2);
+    expect(s2.hasPendingReindex()).toBe(true);
+
+    const res2 = await s2.reindexAll(async () => new Float32Array([0, 1, 0]));
+    expect(res2.l1Count).toBe(2);
+    expect(s2.hasPendingReindex()).toBe(false);
+    s2.close();
+  });
+
+  it("reindexAll keeps pendingReindex when an unembedded L1 row is inserted after the snapshot", async () => {
+    const dir = freshDir();
+    const ts = new Date().toISOString();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    await s1.upsertL1(l1("r1", ts, { content: "old" }), new Float32Array([1, 0, 0]));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info = await s2.init({ provider: "openai", model: "m2" });
+    expect(info.needsReindex).toBe(true);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+    const reindexPromise = s2.reindexAll(async () => {
+      enteredResolve();
+      await gate;
+      return new Float32Array([0, 1, 0]);
+    });
+
+    await entered;
+    await s2.upsertL1(l1("r-new", ts, { content: "new" }));
+    release();
+
+    const res = await reindexPromise;
+    expect(res.l1Count).toBe(1);
+    expect((await s2.queryL1Records()).length).toBe(2);
+    expect(s2.hasPendingReindex()).toBe(true);
+
+    const res2 = await s2.reindexAll(async () => new Float32Array([0, 1, 0]));
+    expect(res2.l1Count).toBe(2);
+    expect(s2.hasPendingReindex()).toBe(false);
+    s2.close();
+  });
+
+  it("reindexAll keeps pendingReindex when insertL0Batch adds rows after the snapshot", async () => {
+    const dir = freshDir();
+    const ts = new Date().toISOString();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    await s1.upsertL0(l0("m1", ts, 1, { messageText: "old-msg" }), new Float32Array([1, 0, 0]));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info = await s2.init({ provider: "openai", model: "m2" });
+    expect(info.needsReindex).toBe(true);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+    const reindexPromise = s2.reindexAll(async () => {
+      enteredResolve();
+      await gate;
+      return new Float32Array([0, 1, 0]);
+    });
+
+    await entered;
+    await s2.insertL0Batch([l0("m2", ts, 2, { messageText: "new-msg" })]);
+    release();
+
+    const res = await reindexPromise;
+    expect(res.l0Count).toBe(1);
+    expect(s2.hasPendingReindex()).toBe(true);
+
+    const res2 = await s2.reindexAll(async () => new Float32Array([0, 1, 0]));
+    expect(res2.l0Count).toBe(2);
+    expect(s2.hasPendingReindex()).toBe(false);
+    s2.close();
+  });
+
   it("StorePool enforces maxStores under concurrent distinct-instance LanceDB cold starts", async () => {
     const dataDir = freshDir();
     const cfg = parseConfig({ storeBackend: "lancedb", embedding: { enabled: false } });

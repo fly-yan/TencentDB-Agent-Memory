@@ -14,7 +14,6 @@
  * - FTS uses an inverted (fts) index on a jieba-tokenized text column.
  */
 import fs from "node:fs";
-import path from "node:path";
 import type { Connection, Table } from "@lancedb/lancedb";
 
 type LanceModule = typeof import("@lancedb/lancedb");
@@ -53,24 +52,30 @@ import {
   rowMatchesIsolation,
 } from "../types.js";
 import type { MemoryRecord } from "../../record/l1-writer.js";
-import { extractQueryTokens, tokenizeForFts } from "../tokenize.js";
+import { lit, isolationWhere, whereFrom, l0WhereParts, l1WhereParts, ftsText } from "./sql.js";
+import {
+  type Row,
+  FTS_COLUMN,
+  num,
+  str,
+  json,
+  buildL1Row,
+  buildL0Row,
+  toL1RecordRow,
+  toL1SearchRow,
+  toL0QueryRow,
+  toProfileRecord,
+  buildProfileRow,
+  ftsScore,
+} from "./rows.js";
+import { LanceEmbeddingMetaStore } from "./embedding-meta.js";
+import { reindexTables } from "./reindex.js";
 
 const TAG = "[lancedb-store]";
 const L1_TABLE = "l1_records";
 const L0_TABLE = "l0_conversations";
 const PROFILE_TABLE = "profiles";
-const FTS_COLUMN = "fts_text";
 const ZERO_VEC_BUFFER = 8;
-const META_FILE = "embedding_meta.json";
-
-/** Persisted description of the embedding space used for this dataset. */
-interface LanceEmbeddingMeta {
-  provider?: string;
-  model?: string;
-  dimensions: number;
-  pendingReindex?: boolean;
-  pendingReason?: string;
-}
 
 export interface LanceMemoryStoreOptions {
   /** Directory for the LanceDB dataset (one dataset per instance/tenant). */
@@ -78,91 +83,6 @@ export interface LanceMemoryStoreOptions {
   /** Embedding dimensions; 0 → keyword-only mode (no vector column). */
   dimensions: number;
   logger?: StoreLogger;
-}
-
-type Row = Record<string, unknown>;
-
-/** Escape a literal for a LanceDB SQL `where` string predicate. */
-function lit(value: string): string {
-  return `'${String(value).replaceAll("'", "''")}'`;
-}
-
-/** Build a LanceDB SQL `where` predicate from an IsolationFilter. */
-function isolationWhere(filter?: IsolationFilter): string {
-  if (!filter) return "";
-  const parts: string[] = [];
-  if (filter.teamId !== undefined) parts.push(`team_id = ${lit(filter.teamId)}`);
-  if (filter.userId !== undefined) parts.push(`user_id = ${lit(filter.userId)}`);
-  if (filter.agentId !== undefined) parts.push(`agent_id = ${lit(filter.agentId)}`);
-  if (filter.sessionId !== undefined) parts.push(`session_id = ${lit(filter.sessionId)}`);
-  if (filter.taskId !== undefined) parts.push(`task_id = ${lit(filter.taskId)}`);
-  if (filter.sessionKey !== undefined) parts.push(`session_key = ${lit(filter.sessionKey)}`);
-  return parts.join(" AND ");
-}
-
-/** Build a generic equality predicate from a snake_case filter object. */
-function whereFrom(fields: Record<string, string | number | undefined>): string {
-  const parts: string[] = [];
-  for (const [k, v] of Object.entries(fields)) {
-    if (v === undefined) continue;
-    parts.push(typeof v === "number" ? `${k} = ${v}` : `${k} = ${lit(v)}`);
-  }
-  return parts.join(" AND ");
-}
-
-/** L0 filter predicates shared by countL0 and queryL0Paginated (SQLite parity). */
-function l0WhereParts(filter?: L0CountFilter): string[] {
-  const parts: string[] = [];
-  if (filter?.sessionId) {
-    const s = lit(filter.sessionId);
-    parts.push(`(session_key = ${s} OR session_id = ${s})`);
-  }
-  if (filter?.teamId !== undefined) parts.push(`team_id = ${lit(filter.teamId)}`);
-  if (filter?.userId !== undefined) parts.push(`user_id = ${lit(filter.userId)}`);
-  if (filter?.agentId !== undefined) parts.push(`agent_id = ${lit(filter.agentId)}`);
-  if (filter?.taskId !== undefined) parts.push(`task_id = ${lit(filter.taskId)}`);
-  if (filter?.timeStartMs !== undefined) parts.push(`timestamp >= ${filter.timeStartMs}`);
-  if (filter?.timeEndMs !== undefined) parts.push(`timestamp <= ${filter.timeEndMs}`);
-  return parts;
-}
-
-/** L1 filter predicates shared by countL1 and queryL1Paginated (SQLite parity). */
-function l1WhereParts(filter?: L1CountFilter): string[] {
-  const parts: string[] = [];
-  if (filter?.type) parts.push(`type = ${lit(filter.type)}`);
-  if (filter?.sessionId) parts.push(`session_id = ${lit(filter.sessionId)}`);
-  if (filter?.teamId !== undefined) parts.push(`team_id = ${lit(filter.teamId)}`);
-  if (filter?.userId !== undefined) parts.push(`user_id = ${lit(filter.userId)}`);
-  if (filter?.agentId !== undefined) parts.push(`agent_id = ${lit(filter.agentId)}`);
-  if (filter?.taskId !== undefined) parts.push(`task_id = ${lit(filter.taskId)}`);
-  if (filter?.timeStart) parts.push(`updated_time >= ${lit(filter.timeStart)}`);
-  if (filter?.timeEnd) parts.push(`updated_time <= ${lit(filter.timeEnd)}`);
-  return parts;
-}
-
-/** Turn an FTS5 MATCH expression (or raw query text) into a plain token string for LanceDB FTS. */
-function ftsText(ftsQuery: string): string {
-  const stripped = ftsQuery
-    .replaceAll('"', " ")
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t && !/^(OR|AND|NOT)$/i.test(t))
-    .join(" ");
-  if (!stripped) return "";
-  const tokens = extractQueryTokens(stripped);
-  if (tokens.length > 0) return tokens.join(" ");
-  return (stripped.match(/[\p{L}\p{N}_]+/gu) ?? []).join(" ");
-}
-
-function num(v: unknown, fallback = 0): number {
-  const n = typeof v === "number" ? v : Number(v);
-  return Number.isFinite(n) ? n : fallback;
-}
-function str(v: unknown, fallback = ""): string {
-  return typeof v === "string" ? v : fallback;
-}
-function json(v: unknown): string {
-  return typeof v === "string" ? v : JSON.stringify(v ?? {});
 }
 
 export class LanceMemoryStore implements IMemoryStore {
@@ -180,16 +100,20 @@ export class LanceMemoryStore implements IMemoryStore {
   private ftsAvailable = false;
   private vecReady = false;
   private embeddingInfo?: EmbeddingProviderInfo;
+  private readonly embeddingMeta: LanceEmbeddingMetaStore;
   private lanceMod?: LanceModule;
   private arrowMod?: ArrowModule;
   private profileWriteQueue: Promise<void> = Promise.resolve();
   private l0WriteQueue: Promise<void> = Promise.resolve();
+  /** Monotonic counter bumped on every L0/L1 write committed through this instance. */
+  private writeGeneration = 0;
 
   constructor(opts: LanceMemoryStoreOptions) {
     this.uri = opts.uri;
     this.dimensions = Math.max(0, Math.floor(opts.dimensions ?? 0));
     this.logger = opts.logger;
     this.vecReady = this.dimensions > 0;
+    this.embeddingMeta = new LanceEmbeddingMetaStore({ uri: this.uri, logger: this.logger });
   }
 
   // ── Lifecycle ────────────────────────────────────────────
@@ -291,7 +215,7 @@ export class LanceMemoryStore implements IMemoryStore {
   private async _reconcileEmbedding(
     providerInfo?: EmbeddingProviderInfo,
   ): Promise<{ needsReindex: boolean; reason?: string }> {
-    const saved = this._readEmbeddingMeta();
+    const saved = await this.embeddingMeta.read();
     const hasData = (((await this.l1?.countRows()) ?? 0) + ((await this.l0?.countRows()) ?? 0)) > 0;
     const reasons: string[] = [];
     let needsReindex = false;
@@ -333,7 +257,7 @@ export class LanceMemoryStore implements IMemoryStore {
       : {};
 
     if (providerInfo) {
-      this._writeEmbeddingMeta({
+      await this.embeddingMeta.write({
         provider: providerInfo.provider,
         model: providerInfo.model,
         dimensions: this.dimensions,
@@ -347,7 +271,7 @@ export class LanceMemoryStore implements IMemoryStore {
       // No provider info available (e.g. init() without providerInfo): still
       // keep dimensions and pendingReindex aligned with schema state without
       // clobbering a previously recorded provider/model pair unless vectors were dropped.
-      this._writeEmbeddingMeta(
+      await this.embeddingMeta.write(
         this.dimensions > 0 && saved
           ? {
               ...(saved.provider !== undefined ? { provider: saved.provider } : {}),
@@ -407,48 +331,7 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   hasPendingReindex(): boolean {
-    return this._readEmbeddingMeta()?.pendingReindex === true;
-  }
-
-  private _clearPendingReindex(): void {
-    const saved = this._readEmbeddingMeta();
-    if (!saved?.pendingReindex) return;
-    this._writeEmbeddingMeta({
-      ...(saved.provider !== undefined ? { provider: saved.provider } : {}),
-      ...(saved.model !== undefined ? { model: saved.model } : {}),
-      dimensions: saved.dimensions,
-    });
-  }
-
-  private _metaPath(): string {
-    return path.join(this.uri, META_FILE);
-  }
-
-  private _readEmbeddingMeta(): LanceEmbeddingMeta | null {
-    try {
-      const raw = fs.readFileSync(this._metaPath(), "utf8");
-      const parsed = JSON.parse(raw) as Partial<LanceEmbeddingMeta> | null;
-      if (!parsed || typeof parsed.dimensions !== "number") return null;
-      return {
-        provider: typeof parsed.provider === "string" ? parsed.provider : undefined,
-        model: typeof parsed.model === "string" ? parsed.model : undefined,
-        dimensions: parsed.dimensions,
-        pendingReindex: parsed.pendingReindex === true ? true : undefined,
-        pendingReason: typeof parsed.pendingReason === "string" ? parsed.pendingReason : undefined,
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  private _writeEmbeddingMeta(meta: LanceEmbeddingMeta): void {
-    try {
-      fs.writeFileSync(this._metaPath(), JSON.stringify(meta), "utf8");
-    } catch (err) {
-      this.logger?.warn?.(
-        `${TAG} failed to persist embedding metadata: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    return this.embeddingMeta.hasPending();
   }
 
   private _seedRow(base: Row): Row {
@@ -574,6 +457,7 @@ export class LanceMemoryStore implements IMemoryStore {
     this.ftsAvailable = false;
     this.degraded = false;
     this.embeddingInfo = undefined;
+    this.embeddingMeta.reset();
   }
 
   // ── Shared helpers ───────────────────────────────────────
@@ -587,6 +471,7 @@ export class LanceMemoryStore implements IMemoryStore {
         .whenMatchedUpdateAll()
         .whenNotMatchedInsertAll()
         .execute([row]);
+      this.writeGeneration += 1;
       return true;
     } catch (err) {
       this.logger?.warn?.(`${TAG} upsert failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -594,63 +479,10 @@ export class LanceMemoryStore implements IMemoryStore {
     }
   }
 
-  private _l1Row(record: MemoryRecord, embedding?: Float32Array): Row {
-    const timestamps = record.timestamps ?? [];
-    const tsStr = timestamps[0] ?? "";
-    const tsStart = timestamps.length > 0 ? timestamps.reduce((a, b) => (a < b ? a : b)) : tsStr;
-    const tsEnd = timestamps.length > 0 ? timestamps.reduce((a, b) => (a > b ? a : b)) : tsStr;
-    const row: Row = {
-      record_id: record.id,
-      content: record.content,
-      [FTS_COLUMN]: tokenizeForFts(record.content),
-      type: record.type ?? "",
-      priority: num(record.priority, 50),
-      scene_name: record.scene_name ?? "",
-      session_key: record.sessionKey ?? "",
-      session_id: record.sessionId || DEFAULT_ISOLATION_ID,
-      team_id: record.teamId || DEFAULT_ISOLATION_ID,
-      task_id: record.taskId || "",
-      user_id: record.userId || DEFAULT_ISOLATION_ID,
-      agent_id: record.agentId || DEFAULT_ISOLATION_ID,
-      version: num(record.version, 0),
-      timestamp_str: tsStr,
-      timestamp_start: tsStart,
-      timestamp_end: tsEnd,
-      created_time: record.createdAt ?? "",
-      updated_time: record.updatedAt ?? "",
-      metadata_json: json(record.metadata),
-    };
-    if (this.vecReady && embedding && !embedding.every((v) => v === 0)) {
-      row.vector = Array.from(embedding);
-    }
-    return row;
-  }
-
-  private _l0Row(record: L0Record, embedding?: Float32Array): Row {
-    const row: Row = {
-      record_id: record.id,
-      session_key: record.sessionKey ?? "",
-      session_id: record.sessionId || DEFAULT_ISOLATION_ID,
-      team_id: record.teamId || DEFAULT_ISOLATION_ID,
-      task_id: record.taskId || "",
-      user_id: record.userId || DEFAULT_ISOLATION_ID,
-      agent_id: record.agentId || DEFAULT_ISOLATION_ID,
-      role: record.role ?? "",
-      message_text: record.messageText ?? "",
-      [FTS_COLUMN]: tokenizeForFts(record.messageText ?? ""),
-      recorded_at: record.recordedAt ?? "",
-      timestamp: num(record.timestamp, 0),
-    };
-    if (this.vecReady && embedding && !embedding.every((v) => v === 0)) {
-      row.vector = Array.from(embedding);
-    }
-    return row;
-  }
-
   // ── L1 Write ─────────────────────────────────────────────
 
   upsertL1(record: MemoryRecord, embedding?: Float32Array): MaybePromise<boolean> {
-    return this._upsertRow(this.l1, "record_id", record.id, this._l1Row(record, embedding));
+    return this._upsertRow(this.l1, "record_id", record.id, buildL1Row(record, embedding, this.vecReady));
   }
 
   async deleteL1(recordId: string, filter?: IsolationFilter): Promise<boolean> {
@@ -665,7 +497,9 @@ export class LanceMemoryStore implements IMemoryStore {
       const before = await this.l1.countRows(w);
       if (before === 0) return false;
       await this.l1.delete(w);
-      return (await this.l1.countRows(w)) < before;
+      const after = await this.l1.countRows(w);
+      if (after < before) this.writeGeneration += 1;
+      return after < before;
     } catch { return false; }
   }
 
@@ -675,7 +509,11 @@ export class LanceMemoryStore implements IMemoryStore {
     const ids = recordIds.map((id) => lit(id)).join(", ");
     const isoSql = filter ? isolationWhere(filter) : "";
     const iso = isoSql ? ` AND ${isoSql}` : "";
-    try { await this.l1.delete(`record_id IN (${ids})${iso}`); return true; } catch { return false; }
+    try {
+      await this.l1.delete(`record_id IN (${ids})${iso}`);
+      this.writeGeneration += 1;
+      return true;
+    } catch { return false; }
   }
 
   async deleteL1Expired(cutoffIso: string): Promise<number> {
@@ -694,7 +532,9 @@ export class LanceMemoryStore implements IMemoryStore {
         return 0;
       }
       await this.l1.delete(expiredWhere);
-      return total - (await this.l1.countRows());
+      const deleted = total - (await this.l1.countRows());
+      if (deleted > 0) this.writeGeneration += 1;
+      return deleted;
     } catch { return 0; }
   }
 
@@ -725,21 +565,8 @@ export class LanceMemoryStore implements IMemoryStore {
       let q = this.l1.query();
       if (parts.length) q = q.where(parts.join(" AND "));
       const rows = await q.orderBy({ columnName: "updated_time", ascending: true }).toArray();
-      return rows.map((r) => this._toL1Row(r as Row));
+      return rows.map((r) => toL1RecordRow(r as Row));
     } catch { return []; }
-  }
-
-  private _toL1Row(r: Row): L1RecordRow {
-    return {
-      record_id: str(r.record_id), content: str(r.content), type: str(r.type),
-      priority: num(r.priority, 50), scene_name: str(r.scene_name),
-      session_key: str(r.session_key), session_id: str(r.session_id),
-      team_id: str(r.team_id), task_id: str(r.task_id),
-      user_id: str(r.user_id), agent_id: str(r.agent_id), version: num(r.version),
-      timestamp_str: str(r.timestamp_str), timestamp_start: str(r.timestamp_start),
-      timestamp_end: str(r.timestamp_end), created_time: str(r.created_time),
-      updated_time: str(r.updated_time), metadata_json: json(r.metadata_json),
-    };
   }
 
   async getAllL1Texts(): Promise<Array<{ record_id: string; content: string; updated_time: string }>> {
@@ -770,7 +597,7 @@ export class LanceMemoryStore implements IMemoryStore {
         if (!Number.isFinite(d)) continue;
         const row = r as Row;
         if (filter && !rowMatchesIsolation(row as never, filter)) continue;
-        const base = this._toL1Row(row);
+        const base = toL1RecordRow(row);
         out.push({
           ...base,
           score: Math.max(0, Math.min(1, 1 - d)),
@@ -797,45 +624,18 @@ export class LanceMemoryStore implements IMemoryStore {
       for (const r of rows) {
         const row = r as Row;
         if (filter && !rowMatchesIsolation(row, filter)) continue;
-        const base = this._l1RowToSearch(row);
-        out.push({ ...base, score: this._ftsScore(row) });
+        const base = toL1SearchRow(row);
+        out.push({ ...base, score: ftsScore(row) });
         if (out.length >= limit) break;
       }
       return out;
     } catch { return []; }
   }
 
-  private _ftsScore(row: Row): number {
-    const raw = row._score ?? row.score ?? 1;
-    const n = num(raw, 1);
-    return n > 0 && n <= 1 ? n : n / (1 + n);
-  }
-
-  private _l1RowToSearch(row: Row): Omit<L1SearchResult, "score"> {
-    return {
-      record_id: str(row.record_id),
-      content: str(row.content),
-      type: str(row.type),
-      priority: num(row.priority),
-      scene_name: str(row.scene_name),
-      timestamp_str: str(row.timestamp_str),
-      timestamp_start: str(row.timestamp_start),
-      timestamp_end: str(row.timestamp_end),
-      version: num(row.version),
-      session_key: str(row.session_key),
-      session_id: str(row.session_id),
-      team_id: str(row.team_id),
-      task_id: str(row.task_id),
-      user_id: str(row.user_id),
-      agent_id: str(row.agent_id),
-      metadata_json: json(row.metadata_json),
-    };
-  }
-
   // ── L0 Write ─────────────────────────────────────────────
 
   upsertL0(record: L0Record, embedding?: Float32Array): MaybePromise<boolean> {
-    return this._upsertRow(this.l0, "record_id", record.id, this._l0Row(record, embedding));
+    return this._upsertRow(this.l0, "record_id", record.id, buildL0Row(record, embedding, this.vecReady));
   }
 
   async updateL0Embedding(recordId: string, embedding: Float32Array): Promise<boolean> {
@@ -845,6 +645,7 @@ export class LanceMemoryStore implements IMemoryStore {
         where: `record_id = ${lit(recordId)}`,
         values: { vector: Array.from(embedding) },
       });
+      if (res.rowsUpdated > 0) this.writeGeneration += 1;
       return res.rowsUpdated > 0;
     } catch (err) {
       this.logger?.warn?.(
@@ -879,7 +680,8 @@ export class LanceMemoryStore implements IMemoryStore {
       }
 
       try {
-        await this.l0.add(records.map((r) => this._l0Row(r)));
+        await this.l0.add(records.map((r) => buildL0Row(r, undefined, this.vecReady)));
+        this.writeGeneration += 1;
         return records.length;
       } catch (err) {
         this.logger?.warn?.(
@@ -900,7 +702,9 @@ export class LanceMemoryStore implements IMemoryStore {
       const before = await this.l0.countRows(w);
       if (before === 0) return false;
       await this.l0.delete(w);
-      return (await this.l0.countRows(w)) < before;
+      const after = await this.l0.countRows(w);
+      if (after < before) this.writeGeneration += 1;
+      return after < before;
     } catch { return false; }
   }
 
@@ -920,7 +724,9 @@ export class LanceMemoryStore implements IMemoryStore {
         return 0;
       }
       await this.l0.delete(expiredWhere);
-      return total - (await this.l0.countRows());
+      const deleted = total - (await this.l0.countRows());
+      if (deleted > 0) this.writeGeneration += 1;
+      return deleted;
     } catch { return 0; }
   }
 
@@ -949,17 +755,8 @@ export class LanceMemoryStore implements IMemoryStore {
         .orderBy({ columnName: "recorded_at", ascending: true })
         .limit(limit)
         .toArray();
-      return rows.map((r) => this._toL0QueryRow(r as Row));
+      return rows.map((r) => toL0QueryRow(r as Row));
     } catch { return []; }
-  }
-
-  private _toL0QueryRow(r: Row): L0QueryRow {
-    return {
-      record_id: str(r.record_id), session_key: str(r.session_key), session_id: str(r.session_id),
-      team_id: str(r.team_id), task_id: str(r.task_id), user_id: str(r.user_id),
-      agent_id: str(r.agent_id), role: str(r.role), message_text: str(r.message_text),
-      recorded_at: str(r.recorded_at), timestamp: num(r.timestamp),
-    };
   }
 
   queryL0ForL1(sessionKey: string, afterRecordedAtMs?: number, limit = 50): Promise<L0QueryRow[]> {
@@ -1021,7 +818,7 @@ export class LanceMemoryStore implements IMemoryStore {
         const d = num(row._distance, Number.NaN);
         if (!Number.isFinite(d)) continue;
         if (filter && !rowMatchesIsolation(row, filter)) continue;
-        const base = this._toL0QueryRow(row);
+        const base = toL0QueryRow(row);
         out.push({
           ...base, role: base.role, score: Math.max(0, Math.min(1, 1 - d)),
         });
@@ -1044,7 +841,7 @@ export class LanceMemoryStore implements IMemoryStore {
       for (const r of rows) {
         const row = r as Row;
         if (filter && !rowMatchesIsolation(row, filter)) continue;
-        out.push({ ...this._toL0QueryRow(row), score: this._ftsScore(row) });
+        out.push({ ...toL0QueryRow(row), score: ftsScore(row) });
         if (out.length >= limit) break;
       }
       return out;
@@ -1053,21 +850,11 @@ export class LanceMemoryStore implements IMemoryStore {
 
   // ── Profiles ─────────────────────────────────────────────
 
-  private _toProfile(r: Row): ProfileRecord {
-    return {
-      id: str(r.id), type: (r.type === "l3" ? "l3" : "l2"),
-      filename: str(r.filename), content: str(r.content), contentMd5: str(r.content_md5),
-      teamId: str(r.team_id) || undefined, agentId: str(r.agent_id) || undefined,
-      userId: str(r.user_id) || undefined, sessionId: str(r.session_id) || undefined,
-      version: num(r.version), createdAtMs: num(r.created_at_ms), updatedAtMs: num(r.updated_at_ms),
-    };
-  }
-
   async pullProfiles(): Promise<ProfileRecord[]> {
     if (!this.profiles) return [];
     try {
       const rows = await this.profiles.query().toArray();
-      return rows.map((r) => this._toProfile(r as Row));
+      return rows.map((r) => toProfileRecord(r as Row));
     } catch { return []; }
   }
 
@@ -1076,7 +863,7 @@ export class LanceMemoryStore implements IMemoryStore {
     try {
       const rows = await this.profiles.query()
         .where(`id IN (${ids.map((id) => lit(id)).join(", ")})`).toArray();
-      return rows.map((r) => this._toProfile(r as Row));
+      return rows.map((r) => toProfileRecord(r as Row));
     } catch { return []; }
   }
 
@@ -1091,7 +878,7 @@ export class LanceMemoryStore implements IMemoryStore {
       if (w) q = q.where(w);
       const rows = await q.toArray();
       return rows
-        .map((r) => this._toProfile(r as Row))
+        .map((r) => toProfileRecord(r as Row))
         .filter((p) => !filter?.pathPrefix || p.filename.startsWith(filter.pathPrefix));
     } catch { return []; }
   }
@@ -1132,13 +919,7 @@ export class LanceMemoryStore implements IMemoryStore {
       }
 
       try {
-        const rows = records.map((r) => ({
-          id: r.id, type: r.type, filename: r.filename, content: r.content,
-          content_md5: r.contentMd5, team_id: r.teamId ?? "",
-          agent_id: r.agentId ?? "", user_id: r.userId ?? "",
-          session_id: r.sessionId ?? "", version: num(r.version),
-          created_at_ms: num(r.createdAtMs), updated_at_ms: num(r.updatedAtMs),
-        }));
+        const rows = records.map((r) => buildProfileRow(r));
         // Transactional replace: keep the previous rows if the new write fails.
         await this.profiles.mergeInsert("id")
           .whenMatchedUpdateAll()
@@ -1169,57 +950,27 @@ export class LanceMemoryStore implements IMemoryStore {
   ): Promise<{ l1Count: number; l0Count: number }> {
     if (!this.conn || !this.vecReady || this.degraded) return { l1Count: 0, l0Count: 0 };
 
-    let interrupted = false;
-
-    const reindexTable = async (
-      table: Table | undefined,
-      idField: string,
-      textField: string,
-      layer: "L1" | "L0",
-    ): Promise<number> => {
-      if (!table || !this.conn || this.degraded) {
-        interrupted = true;
-        return 0;
+    const generationBefore = this.writeGeneration;
+    const result = await reindexTables(
+      [
+        { table: this.l1, idField: "record_id", textField: "content", layer: "L1" },
+        { table: this.l0, idField: "record_id", textField: "message_text", layer: "L0" },
+      ],
+      embedFn,
+      onProgress,
+      () => Boolean(this.conn) && !this.degraded,
+    );
+    if (!result.interrupted && this.conn && !this.degraded) {
+      if (this.writeGeneration !== generationBefore) {
+        // A write landed after the snapshot, or rewrote a row after its vector
+        // update (e.g. a metadata-only upsert or an unembedded insert). Keep
+        // pendingReindex set so a follow-up pass can refresh it.
+        await this.embeddingMeta.markPending("concurrent writes during reindex", this.dimensions);
+      } else {
+        await this.embeddingMeta.clearPending();
       }
-      const all = await table.query().select([idField, textField]).toArray();
-      let done = 0;
-      for (let i = 0; i < all.length; i++) {
-        if (!this.conn || this.degraded) {
-          interrupted = true;
-          return done;
-        }
-        const row = all[i] as Row;
-        const id = str(row[idField]);
-        const text = str(row[textField]);
-        const vector = Array.from(await embedFn(text));
-        if (!this.conn || this.degraded) {
-          interrupted = true;
-          return done;
-        }
-        // Update ONLY the vector column conditioned on unchanged text so
-        // concurrent upsert/delete writes are never overwritten with a stale snapshot.
-        const res = await table.update({
-          where: `${idField} = ${lit(id)} AND ${textField} = ${lit(text)}`,
-          values: { vector },
-        });
-        if (res.rowsUpdated > 0) {
-          done++;
-        } else if ((await table.countRows(`${idField} = ${lit(id)}`)) > 0) {
-          // Concurrent write modified this row's text before we wrote its vector;
-          // keep pendingReindex set so a follow-up pass can refresh it.
-          interrupted = true;
-        }
-        onProgress?.(i + 1, all.length, layer);
-      }
-      return done;
-    };
-
-    const l1Count = await reindexTable(this.l1, "record_id", "content", "L1");
-    const l0Count = await reindexTable(this.l0, "record_id", "message_text", "L0");
-    if (!interrupted && this.conn && !this.degraded) {
-      this._clearPendingReindex();
     }
-    return { l1Count, l0Count };
+    return { l1Count: result.l1Count, l0Count: result.l0Count };
   }
 
   // ── Optional v2 pagination ───────────────────────────────
@@ -1236,7 +987,7 @@ export class LanceMemoryStore implements IMemoryStore {
         .offset(filter.offset)
         .limit(filter.limit)
         .toArray();
-      return { rows: rows.map((r) => this._toL0QueryRow(r as Row)), total };
+      return { rows: rows.map((r) => toL0QueryRow(r as Row)), total };
     } catch { return { rows: [], total: 0 }; }
   }
 
@@ -1252,7 +1003,7 @@ export class LanceMemoryStore implements IMemoryStore {
         .offset(filter.offset)
         .limit(filter.limit)
         .toArray();
-      return { rows: rows.map((r) => this._toL1Row(r as Row)), total };
+      return { rows: rows.map((r) => toL1RecordRow(r as Row)), total };
     } catch { return { rows: [], total: 0 }; }
   }
 
@@ -1269,7 +1020,9 @@ export class LanceMemoryStore implements IMemoryStore {
     try {
       const before = await this.l0.countRows(w);
       await this.l0.delete(w);
-      return before - (await this.l0.countRows(w));
+      const deleted = before - (await this.l0.countRows(w));
+      if (deleted > 0) this.writeGeneration += 1;
+      return deleted;
     } catch { return 0; }
   }
 
@@ -1287,11 +1040,13 @@ export class LanceMemoryStore implements IMemoryStore {
         const before = await this.l0.countRows(w);
         await this.l0.delete(w);
         l0Deleted = before - (await this.l0.countRows(w));
+        if (l0Deleted > 0) this.writeGeneration += 1;
       }
       if (this.l1) {
         const before = await this.l1.countRows(w);
         await this.l1.delete(w);
         l1Deleted = before - (await this.l1.countRows(w));
+        if (l1Deleted > 0) this.writeGeneration += 1;
       }
       if (this.profiles) {
         const before = await this.profiles.countRows(w);

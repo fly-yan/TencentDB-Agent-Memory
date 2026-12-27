@@ -359,9 +359,7 @@ export class StorePool {
     const task = pooledStore.store
       .reindexAll((text) => embedSvc.embed(text))
       .then((res) => {
-        const stillPending =
-          typeof (pooledStore.store as { hasPendingReindex?: () => boolean }).hasPendingReindex === "function" &&
-          (pooledStore.store as { hasPendingReindex: () => boolean }).hasPendingReindex();
+        const stillPending = pooledStore.store.hasPendingReindex?.() === true;
         if (stillPending) {
           pooledStore.needsReindex = true;
           this.logger.warn(
