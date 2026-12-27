@@ -34,6 +34,8 @@ export interface LanceOptimizeOptions {
 export interface LanceOptimizeResult {
   optimizedTables: string[];
   failedTables: string[];
+  /** True when skipped (e.g. another cluster node holds the global maintenance lock). */
+  skipped?: boolean;
 }
 
 export interface LanceAutoOptimizeOptions {
@@ -418,13 +420,15 @@ export class LanceAutoMaintenance {
       try {
         const res = await this.deps.runOptimize(options);
         if (this.stopped) return false;
-        if (res.failedTables.length === 0) {
+        if (res.skipped || res.failedTables.length === 0) {
           this.lastCompletedGen = startGen;
-          if (!options.indexFoldOnly && options.cleanupOlderThanDays !== undefined) {
-            this.lastPrunedGen = startGen;
-            this.hasUnprunedFoldVersions = false;
-          } else {
-            this.hasUnprunedFoldVersions = true;
+          if (!res.skipped) {
+            if (!options.indexFoldOnly && options.cleanupOlderThanDays !== undefined) {
+              this.lastPrunedGen = startGen;
+              this.hasUnprunedFoldVersions = false;
+            } else {
+              this.hasUnprunedFoldVersions = true;
+            }
           }
           this.deps.logger?.debug?.(
             `${TAG} background maintenance completed (reason=${reason}, tables=${res.optimizedTables.join(",")})`,

@@ -273,6 +273,31 @@ memory:
 - 启动时自动检查 FTS 未索引积压并在后台补偿；与 `reindexAll` 互斥避让，`close()` 自动停止。
 - 配置项（`memory.lancedb`）：`autoOptimize`（默认 `true`）、`optimizeAfterWrites`（默认 `50`）、`optimizeIntervalMs`（默认 `21600000`）、`optimizeCleanupOlderThanDays`（默认不设置=不清理版本）。多副本共享同一对象存储前缀时不能依赖各自本地计数触发，需等后续集群协调方案。
 
+##### 多机集群协调（`memory.lancedb.cluster`，面向共享 S3/OSS 的后续集群方案）
+
+> 定位：当**多台机器 / 多个副本**共享同一个远程 `s3://` 数据集时使用；单机本地或单机 S3 请保持默认关闭（`enabled` 默认 `false`）。
+
+- **不另起 Redis 容器、不复用 `STATE_BACKEND` 私有子模块**：直接使用现成的 `@sesamecare-oss/redlock`（可选依赖、按需懒加载）+ 项目已有的 `ioredis`，默认读取项目现有 `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` / `REDIS_DB` 连接**同一个 Redis 实例**，key 统一挂在 `${REDIS_KEY_PREFIX ?? "tdai_memory_v2"}:lancedb:<datasetHash>` 前缀下（锁/频道 key 不含任何 URI 凭证，URI 只以哈希标识）。也可用 `redisUrl` 或 `redisHost` 等覆盖。
+- **强制远程 URI 防呆**：`cluster.enabled: true` 时 `memory.lancedb.uri` 必须是 `s3://` 等远程 URI，配本地路径会直接报错拒绝启动，避免多节点各自写本地盘造成数据分裂。
+- **全局单点维护锁（fail-closed）**：开启集群协调后，无论是手动 `store.optimize()` 还是自动维护，都会先非阻塞抢一把全局维护锁（`maint`）。抢不到（别的节点正在跑）或 Redis 不可用时，本节点**直接跳过本次维护（返回 `skipped: true`）**，绝不裸跑 compaction，保证集群同一时刻最多一个节点在做 `optimize`。
+- **跨节点 profile 写锁（默认开启）**：`syncProfiles` 包在跨节点锁（`profiles`）内执行，补上 CAS 单独无法覆盖的“首次并发插入产生重复行”竞态。抢锁超时（被别人占用）不会绕过锁，直接报错让上层重试；只有 Redis 故障（非锁占用）时按 `failureMode` 处理：`bypass`（默认，降级到数据库层 CAS 兜底）或 `fail`（直接报错）。
+- **L1/L0 普通 upsert 写锁（可选 `lockWrites`，默认 `false`）**：默认靠 Lance OCC + `_withCommitRetry` 并发重试即可；开启后每次 upsert 也会串行经过跨节点锁（吞吐换更低冲突）。
+- **跨节点变更通知（`pubsub` 默认开启）**：写成功后按节流间隔（`publishThrottleMs`，默认 100ms）向频道广播 `{datasetHash, writeGen}`；其他节点在独立的 `duplicate()` 订阅连接（绝不在锁/命令连接上做 SUBSCRIBE）上收到非本实例消息后，按 `refreshDebounceMs`（默认 100ms）防抖调用 `checkoutLatest()` 刷新表句柄，弥补单纯靠 `readConsistencyIntervalMs` 轮询的延迟与 OSS GET 开销。Pub/Sub 不可用时不影响写入，仍由 `readConsistencyIntervalMs` 定时刷新兜底。
+- 配置示例：
+  ```yaml
+  memory:
+    storeBackend: "lancedb"
+    lancedb:
+      uri: "s3://oss-bucket/agent-memory"
+      cluster:
+        enabled: true          # 必须配 s3:// 远程 uri
+        # redisUrl: "redis://:password@redis-host:6379/0"  # 不配则自动用项目 REDIS_* 环境变量
+        lockProfiles: true
+        lockWrites: false
+        failureMode: "bypass"
+  ```
+
+
 
 > **对象存储部署注意事项**：
 > - **多节点写入**：Embedded + S3 推荐**单写多读**或按 `service_id` 粘性路由到固定节点；虽然写路径已内置 Commit Conflict 指数退避重试，但高频多节点并发写仍会产生重试开销，且底层 S3 / MinIO 需支持 Conditional Put（`If-None-Match`）。

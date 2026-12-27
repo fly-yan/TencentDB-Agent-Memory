@@ -94,6 +94,7 @@ const FTS_INDEX_MAX_RETRIES = 8;
 export const DEFAULT_REMOTE_READ_CONSISTENCY_INTERVAL_MS = 5_000;
 
 export type { LanceAutoOptimizeOptions, LanceOptimizeOptions, LanceOptimizeResult } from "./maintenance.js";
+import type { LanceClusterCoordinationOptions, LanceRedisCoordinator, RedisLikeClient } from "./redis-coordination.js";
 
 export function isRetryableCommitConflict(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -116,6 +117,14 @@ export interface LanceMemoryStoreOptions {
   readConsistencyIntervalMs?: number;
   /** Single-process automatic background maintenance (local or S3 storage). Enabled by default. */
   autoOptimize?: LanceAutoOptimizeOptions;
+  /**
+   * Optional cross-node Redis coordination for cluster deployments sharing a remote
+   * `s3://` dataset (uses existing project REDIS_* config by default). Requires a
+   * remote URI; local directories throw. Default disabled.
+   */
+  cluster?: LanceClusterCoordinationOptions;
+  /** @internal Inject a shared ioredis-compatible client for tests/embedding hosts. */
+  clusterClient?: RedisLikeClient;
   logger?: StoreLogger;
 }
 
@@ -156,6 +165,12 @@ export class LanceMemoryStore implements IMemoryStore {
   private closePromise?: Promise<void>;
   /** Incremented by close(); async init work from an older generation must not publish state. */
   private lifecycleGeneration = 0;
+  private readonly clusterOptions?: LanceClusterCoordinationOptions;
+  private readonly clusterClient?: RedisLikeClient;
+  private clusterCoord?: LanceRedisCoordinator;
+  private refreshTimer?: ReturnType<typeof setTimeout>;
+  private refreshInFlight = false;
+  private refreshPending = false;
 
   constructor(opts: LanceMemoryStoreOptions) {
     this.uri = opts.uri;
@@ -176,6 +191,13 @@ export class LanceMemoryStore implements IMemoryStore {
     });
     this.vecReady = this.dimensions > 0;
     this.autoOptimizeOptions = opts.autoOptimize;
+    this.clusterOptions = opts.cluster;
+    this.clusterClient = opts.clusterClient;
+    if (this.clusterOptions?.enabled && !this.isRemote) {
+      throw new Error(
+        `${TAG} cluster coordination requires a remote shared URI (e.g. s3://bucket/prefix); local directories are single-node only`,
+      );
+    }
   }
 
   // ── Lifecycle ────────────────────────────────────────────
@@ -305,6 +327,7 @@ export class LanceMemoryStore implements IMemoryStore {
         this.profiles = undefined;
         this.metaTable = undefined;
         this.embeddingMeta.reset();
+        this._cleanupClusterRuntime();
         this.ftsAvailable = false;
         this.degraded = true;
         // Clear initPromise so a transient S3/network/cold-start failure does not
@@ -383,6 +406,30 @@ export class LanceMemoryStore implements IMemoryStore {
     const l0Fts = await this._ensureFtsIndex(l0, FTS_COLUMN, generation);
     this._assertLifecycleCurrent(generation);
     this.ftsAvailable = l1Fts && l0Fts;
+
+    // Initialize optional cross-node Redis coordination BEFORE auto maintenance
+    // starts, so even its very first run goes through the global maintenance lock.
+    this._cleanupClusterRuntime();
+    if (this.clusterOptions?.enabled) {
+      const { LanceRedisCoordinator } = await import("./redis-coordination.js");
+      const coord = new LanceRedisCoordinator({
+        uri: this.uri,
+        options: this.clusterOptions,
+        logger: this.logger,
+        client: this.clusterClient,
+      });
+      try {
+        coord.onChangeNotice(() => this._scheduleRemoteRefresh());
+        await coord.init();
+        this.clusterCoord = coord;
+      } catch (err) {
+        await coord.close().catch(() => undefined);
+        if (this.clusterOptions?.failureMode === "fail") throw err;
+        this.logger?.warn?.(
+          `${TAG} cluster Redis coordination failed to initialize; falling back to DB-level OCC/CAS: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     // Start automatic maintenance only once init fully succeeded.
     this.autoMaintenance?.stop();
@@ -848,6 +895,7 @@ export class LanceMemoryStore implements IMemoryStore {
     this.embeddingMeta.reset();
     const drain = (async (): Promise<void> => {
       await Promise.allSettled([prevClose, initAtClose, maintenance?.waitForIdle(), barrier]);
+      await this._cleanupClusterRuntime();
       try {
         if (generation === this.lifecycleGeneration) this.embeddingMeta.reset();
         connToClose?.close();
@@ -867,14 +915,97 @@ export class LanceMemoryStore implements IMemoryStore {
     await this.closePromise;
   }
 
+  private async _cleanupClusterRuntime(): Promise<void> {
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
+    }
+    this.refreshInFlight = false;
+    this.refreshPending = false;
+    const coord = this.clusterCoord;
+    this.clusterCoord = undefined;
+    if (coord) await coord.close().catch(() => undefined);
+  }
+
+  private _scheduleRemoteRefresh(): void {
+    if (this.closing || this.clusterOptions?.enabled !== true || !this.conn || this.degraded) return;
+    if (this.refreshTimer) return;
+    const debounceMs = Math.max(10, this.clusterOptions.refreshDebounceMs ?? 100);
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      void this._runRemoteRefresh();
+    }, debounceMs);
+    this.refreshTimer.unref?.();
+  }
+
+  private async _runRemoteRefresh(): Promise<void> {
+    if (this.closing || !this.conn || this.degraded) return;
+    if (this.refreshInFlight) {
+      this.refreshPending = true;
+      return;
+    }
+    this.refreshInFlight = true;
+    try {
+      await Promise.all([
+        this._refreshTable(this.l1, true),
+        this._refreshTable(this.l0, true),
+        this._refreshTable(this.profiles, true),
+      ]);
+    } catch (err) {
+      this.logger?.warn?.(`${TAG} remote refresh after change notice failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.refreshInFlight = false;
+      if (this.refreshPending && !this.closing) {
+        this.refreshPending = false;
+        this._scheduleRemoteRefresh();
+      }
+    }
+  }
+
+  private async _withClusterLock<T>(
+    scope: string,
+    fn: () => Promise<T>,
+  ): Promise<{ executed: true; value: T } | { executed: false }> {
+    const coord = this.clusterCoord;
+    if (!coord || this.clusterOptions?.enabled !== true) {
+      return { executed: true, value: await fn() };
+    }
+    const res = await coord.runExclusive(scope, {}, () => fn());
+    if (res.ran) return { executed: true, value: res.value };
+    // Contention timeout NEVER bypasses the lock; only Redis outages may bypass (when configured).
+    if (res.reason === "contention") {
+      throw new Error(`${TAG} cluster lock ${scope} busy after wait timeout; caller should retry`);
+    }
+    if (this.clusterOptions?.failureMode === "fail") {
+      throw new Error(`${TAG} cluster Redis lock ${scope} unavailable (failureMode=fail)`);
+    }
+    this.logger?.warn?.(`${TAG} cluster lock ${scope} bypassed on Redis error; relying on DB-level OCC/CAS`);
+    return { executed: true, value: await fn() };
+  }
+
   // ── Shared helpers ───────────────────────────────────────
 
   private _noteDataModification(): void {
     this.writeGeneration += 1;
     this.autoMaintenance?.noteWrite();
+    this.clusterCoord?.publishChange(this.writeGeneration);
   }
 
   private async _upsertRow(table: Table | undefined, idField: string, id: string, row: Row): Promise<boolean> {
+    if (!table || this.degraded) return false;
+    try {
+      if (this.clusterCoord && this.clusterOptions?.lockWrites) {
+        const res = await this._withClusterLock("write", () => this._upsertRowInner(table, idField, id, row));
+        return res.executed ? res.value : false;
+      }
+      return await this._upsertRowInner(table, idField, id, row);
+    } catch (err) {
+      this.logger?.warn?.(`${TAG} upsert lock failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  private async _upsertRowInner(table: Table | undefined, idField: string, id: string, row: Row): Promise<boolean> {
     if (!table || this.degraded) return false;
     try {
       // mergeInsert is a single transaction: a failed write leaves the old
@@ -1334,7 +1465,16 @@ export class LanceMemoryStore implements IMemoryStore {
 
   async syncProfiles(records: ProfileSyncRecord[]): Promise<void> {
     if (!this.profiles || records.length === 0) return;
+    if (this.clusterCoord && this.clusterOptions?.lockProfiles !== false) {
+      // Cross-node lock closes the first-insert race that CAS alone cannot cover.
+      const res = await this._withClusterLock("profiles", () => this._syncProfilesInner(records));
+      if (!res.executed) throw new Error(`${TAG} syncProfiles skipped unexpectedly`);
+      return;
+    }
+    await this._syncProfilesInner(records);
+  }
 
+  private async _syncProfilesInner(records: ProfileSyncRecord[]): Promise<void> {
     await this._withProfileLock(async () => {
       if (!this.profiles) {
         throw new Error(`${TAG} syncProfiles failed: store is closed`);
@@ -1446,8 +1586,19 @@ export class LanceMemoryStore implements IMemoryStore {
    */
   async optimize(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
     if (this.closing || !this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
-    // Single outer gate acquisition; _optimizeUnlocked never re-enters the gate.
-    return this._withMaintenanceGate(() => this._optimizeUnlocked(options));
+    // Lock order is strictly local gate → non-blocking Redis maint lock; the unlocked
+    // inner method never touches either lock, so there is no recursion or cycle.
+    return this._withMaintenanceGate(() => this._optimizeWithClusterLock(options));
+  }
+
+  private async _optimizeWithClusterLock(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
+    if (this.closing || !this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
+    if (this.clusterCoord && this.clusterOptions?.enabled === true) {
+      const res = await this.clusterCoord.runExclusive("maint", { waitMs: 0 }, () => this._optimizeUnlocked(options));
+      if (!res.ran) return { optimizedTables: [], failedTables: [], skipped: true };
+      return res.value;
+    }
+    return this._optimizeUnlocked(options);
   }
 
   private async _optimizeUnlocked(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {

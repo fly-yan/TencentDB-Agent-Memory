@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import * as lance from "@lancedb/lancedb";
 import { DEFAULT_REMOTE_READ_CONSISTENCY_INTERVAL_MS, LanceMemoryStore, isRetryableCommitConflict } from "./memory-store.js";
+import type { LanceRedisCoordinator, RedisLikeClient } from "./redis-coordination.js";
 import {
   isRemoteLanceUri,
   joinLanceUri,
@@ -553,6 +554,61 @@ describe.skipIf(!process.env.LANCEDB_S3_TEST_URI)("LanceMemoryStore S3 / MinIO i
       expect(autoRuns).toBe(runsAtClose);
     } finally {
       store.close();
+    }
+  });
+
+  it("cluster coordination prevents duplicate first-time profile inserts across two S3 store instances", async () => {
+    const baseUri = process.env.LANCEDB_S3_TEST_URI!;
+    const runUri = joinLanceUri(baseUri, `it-cluster-prof-${Date.now()}`);
+    const resolved = resolveLanceConnectionConfig({ uri: runUri });
+    const redisServer = new FakeRedisServer();
+
+    const mkStore = () => {
+      const s = new LanceMemoryStore({
+        uri: runUri,
+        dimensions: 4,
+        storageOptions: resolved.storageOptions,
+        readConsistencyIntervalMs: resolved.readConsistencyIntervalMs,
+        cluster: { enabled: true, lockProfiles: true, lockWaitMs: 5000, pubsub: true, refreshDebounceMs: 20 },
+        clusterClient: asRedisLike(new FakeRedisClient(redisServer)),
+      });
+      return s;
+    };
+    const s1 = mkStore();
+    const s2 = mkStore();
+    try {
+      await Promise.all([
+        s1.init({ provider: "openai", model: "test-s3-cluster" }),
+        s2.init({ provider: "openai", model: "test-s3-cluster" }),
+      ]);
+      const rec = (content: string) => ({
+        id: "shared-first-profile", type: "l2" as const, filename: "p.md",
+        content, contentMd5: content, teamId: "t1", agentId: "a1", userId: "u1",
+        version: 1, createdAtMs: 1, updatedAtMs: 1,
+      });
+      // Fire 6 concurrent first-time syncs from two independent connections on same baseline=0.
+      const outcomes = await Promise.allSettled([
+        s1.syncProfiles([{ ...rec("from-s1-a"), baselineVersion: 0 }]),
+        s2.syncProfiles([{ ...rec("from-s2-a"), baselineVersion: 0 }]),
+        s1.syncProfiles([{ ...rec("from-s1-b"), baselineVersion: 0 }]),
+        s2.syncProfiles([{ ...rec("from-s2-b"), baselineVersion: 0 }]),
+      ]);
+      // At least one succeeded, and no cross-connection duplicate rows exist.
+      expect(outcomes.some((o) => o.status === "fulfilled")).toBe(true);
+      const profiles = await s1.queryProfiles({ pathPrefix: "p.md" });
+      expect(profiles.filter((p) => p.id === "shared-first-profile")).toHaveLength(1);
+
+      // Maintenance lock blocks concurrent optimize across two cluster nodes.
+      const internals = s1 as unknown as { clusterCoord?: LanceRedisCoordinator };
+      const coord1 = internals.clusterCoord!;
+      await coord1.runExclusive("maint", { ttlMs: 5000, waitMs: 0 }, async () => {
+        const skipped = await s2.optimize();
+        expect(skipped.skipped).toBe(true);
+      });
+    } finally {
+      s1.close();
+      s2.close();
+      await new Promise((r) => setTimeout(r, 50));
     }
   });
 });
@@ -2853,5 +2909,348 @@ describe("LanceDB S3 branch review hardening", () => {
     await closePromise;
     expect(err).toBeInstanceOf(Error);
     expect(reindexCalls).toBe(0);
+  });
+});
+
+interface FakeEntry { value: string; expiresAt: number }
+
+/** Shared in-memory state simulating ONE Redis server (key space + pub/sub bus). */
+class FakeRedisServer {
+  entries = new Map<string, FakeEntry>();
+  clients: FakeRedisClient[] = [];
+  failCommands = false;
+
+  getEntry(key: string): FakeEntry | undefined {
+    const e = this.entries.get(key);
+    if (e && e.expiresAt <= Date.now()) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return e;
+  }
+
+  runScript(name: string, callArgs: unknown[]): number {
+    if (this.failCommands) throw new Error("ECONNREFUSED mock redis outage");
+    const numKeys = Number(callArgs[0]);
+    const keys = callArgs.slice(1, 1 + numKeys).map(String);
+    const value = String(callArgs[numKeys + 2]);
+    const duration = Number(callArgs[numKeys + 3]);
+
+    if (name === "acquireLock") {
+      for (const k of keys) if (this.getEntry(k)) return 0;
+      for (const k of keys) this.entries.set(k, { value, expiresAt: Date.now() + duration });
+      return keys.length;
+    }
+    if (name === "extendLock") {
+      for (const k of keys) {
+        const e = this.getEntry(k);
+        if (!e || e.value !== value) return 0;
+      }
+      for (const k of keys) this.entries.set(k, { value, expiresAt: Date.now() + duration });
+      return keys.length;
+    }
+    if (name === "releaseLock") {
+      let count = 0;
+      for (const k of keys) {
+        const e = this.getEntry(k);
+        if (e && e.value === value) {
+          this.entries.delete(k);
+          count += 1;
+        }
+      }
+      return count;
+    }
+    throw new Error(`unexpected script ${name}`);
+  }
+}
+
+class FakeRedisClient {
+  subscribeCalls = 0;
+  quitCalled = false;
+  closed = false;
+  private channels = new Set<string>();
+  private listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+
+  constructor(private readonly server: FakeRedisServer) {
+    server.clients.push(this);
+  }
+
+  defineCommand(name: string, _def: { lua: string }): void {
+    (this as unknown as Record<string, unknown>)[name] = (...args: unknown[]) =>
+      Promise.resolve(this.server.runScript(name, args));
+  }
+
+  set(..._args: Array<string | number>): Promise<unknown> {
+    return Promise.resolve("OK");
+  }
+  eval(..._args: unknown[]): Promise<unknown> {
+    return Promise.resolve(0);
+  }
+
+  duplicate(): FakeRedisClient {
+    return new FakeRedisClient(this.server);
+  }
+
+  on(event: string, cb: (...args: unknown[]) => void): this {
+    const arr = this.listeners.get(event) ?? [];
+    arr.push(cb);
+    this.listeners.set(event, arr);
+    return this;
+  }
+
+  subscribe(channel: string): Promise<unknown> {
+    this.subscribeCalls += 1;
+    this.channels.add(channel);
+    return Promise.resolve(this.channels.size);
+  }
+
+  unsubscribe(channel?: string): Promise<unknown> {
+    if (channel) this.channels.delete(channel);
+    else this.channels.clear();
+    return Promise.resolve(this.channels.size);
+  }
+
+  async publish(channel: string, message: string): Promise<number> {
+    if (this.server.failCommands) throw new Error("mock redis publish outage");
+    let receivers = 0;
+    for (const c of this.server.clients) {
+      if (c.channels.has(channel) && !c.closed) {
+        receivers += 1;
+        const cbs = c.listeners.get("message") ?? [];
+        queueMicrotask(() => {
+          if (!c.closed) for (const cb of cbs) cb(channel, message);
+        });
+      }
+    }
+    return receivers;
+  }
+
+  async quit(): Promise<string> {
+    this.closed = true;
+    this.quitCalled = true;
+    return "OK";
+  }
+
+  disconnect(): void {
+    this.closed = true;
+  }
+}
+
+const asRedisLike = (c: FakeRedisClient) => c as unknown as RedisLikeClient;
+const baseClusterOpts = { enabled: true, lockWaitMs: 150, pubsub: true, refreshDebounceMs: 20, publishThrottleMs: 10 };
+
+async function makeTestCoordinator(
+  server: FakeRedisServer,
+  uri: string,
+  opts: Record<string, unknown> = {},
+): Promise<LanceRedisCoordinator> {
+  const { LanceRedisCoordinator } = await import("./redis-coordination.js");
+  const coord = new LanceRedisCoordinator({
+    uri,
+    options: { ...baseClusterOpts, ...opts },
+    client: asRedisLike(new FakeRedisClient(server)),
+  });
+  await coord.init();
+  return coord;
+}
+
+function injectClusterForTest(
+  store: LanceMemoryStore,
+  coord: LanceRedisCoordinator | undefined,
+  opts: Record<string, unknown>,
+): void {
+  (store as unknown as { clusterOptions?: unknown; clusterCoord?: unknown }).clusterOptions = opts;
+  (store as unknown as { clusterOptions?: unknown; clusterCoord?: unknown }).clusterCoord = coord;
+}
+
+describe("LanceRedisCoordinator & cluster store integration", () => {
+  afterEach(() => {
+    // clear any shared client mocks
+    vi.restoreAllMocks();
+  });
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("config requires remote URI when cluster.enabled is true, and maps cluster options", async () => {
+    const { resolveLanceClusterOptions } = await import("./redis-coordination.js");
+    expect(() => parseConfig({
+      storeBackend: "lancedb",
+      lancedb: { uri: "/tmp/local-lance", cluster: { enabled: true } },
+    })).toThrow(/remote shared URI/);
+    // Omitted uri defaults to local disk → also rejected.
+    expect(() => parseConfig({
+      storeBackend: "lancedb",
+      lancedb: { cluster: { enabled: true } },
+    })).toThrow(/remote shared URI/);
+
+    const cfg = parseConfig({
+      storeBackend: "lancedb",
+      lancedb: { uri: "s3://bucket/prefix", cluster: { enabled: true, lockWrites: true, failureMode: "fail" } },
+    });
+    expect(cfg.lancedb?.cluster?.enabled).toBe(true);
+    expect(resolveLanceClusterOptions(cfg.lancedb?.cluster)).toMatchObject({
+      enabled: true, lockWrites: true, failureMode: "fail",
+    });
+
+    expect(() => new LanceMemoryStore({
+      uri: freshDir(), dimensions: 3, cluster: { enabled: true },
+    })).toThrow(/remote shared URI/);
+  });
+
+  it("real Redlock mutual exclusion over shared Redis: contention vs redis-error classification", async () => {
+    const server = new FakeRedisServer();
+    const uri = "s3://lance-cluster-test/blocks";
+    const c1 = await makeTestCoordinator(server, uri, { pubsub: false });
+    const c2 = await makeTestCoordinator(server, uri, { pubsub: false });
+    try {
+      let innerResult: unknown;
+      const r1 = await c1.runExclusive("profiles", { ttlMs: 5000, waitMs: 0 }, async () => {
+        innerResult = await c2.runExclusive("profiles", { ttlMs: 5000, waitMs: 0 }, async () => "should-not-run");
+        return "outer-done";
+      });
+      expect(r1).toEqual({ ran: true, value: "outer-done" });
+      expect(innerResult).toEqual({ ran: false, reason: "contention" });
+
+      // After release, another process can acquire cleanly.
+      const r2 = await c2.runExclusive("profiles", { ttlMs: 5000, waitMs: 0 }, async () => "c2-after");
+      expect(r2).toEqual({ ran: true, value: "c2-after" });
+
+      // Business error propagates unchanged.
+      await expect(c1.runExclusive("profiles", { ttlMs: 5000 }, async () => {
+        throw new Error("biz-conflict");
+      })).rejects.toThrow("biz-conflict");
+
+      // Redis outage is classified separately from contention.
+      server.failCommands = true;
+      const rErr = await c1.runExclusive("profiles", { ttlMs: 5000, waitMs: 0 }, async () => "never");
+      expect(rErr).toEqual({ ran: false, reason: "redis-error" });
+    } finally {
+      await c1.close();
+      await c2.close();
+    }
+  });
+
+  it("optimize uses non-blocking global maintenance lock and is fail-closed on Redis outage", async () => {
+    const server = new FakeRedisServer();
+    const uri = "s3://bucket-maint/dataset";
+    const coord = await makeTestCoordinator(server, uri, { pubsub: false });
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 3, autoOptimize: { enabled: false } });
+    await store.init();
+    injectClusterForTest(store, coord, { enabled: true, failureMode: "bypass" });
+
+    const internals = store as unknown as { l1: lance.Table };
+    const nativeSpy = vi.spyOn(internals.l1, "optimize").mockResolvedValue({} as never);
+
+    try {
+      // Another node holds maint lock → this node's optimize must SKIP without touching tables.
+      await coord.runExclusive("maint", { ttlMs: 5000, waitMs: 0 }, async () => {
+        const skipped = await store.optimize();
+        expect(skipped.skipped).toBe(true);
+        expect(skipped.optimizedTables).toEqual([]);
+      });
+      expect(nativeSpy).not.toHaveBeenCalled();
+
+      // Once lock free, optimize runs normally.
+      const normal = await store.optimize({ indexFoldOnly: true, targets: ["L1"] });
+      expect(normal.skipped).toBeUndefined();
+      expect(normal.optimizedTables).toContain("l1_records");
+      expect(nativeSpy).toHaveBeenCalledTimes(1);
+
+      // Redis outage → maintenance is fail-closed (never bare-runs optimize).
+      nativeSpy.mockClear();
+      server.failCommands = true;
+      const failClosed = await store.optimize({ indexFoldOnly: true, targets: ["L1"] });
+      expect(failClosed.skipped).toBe(true);
+      expect(nativeSpy).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+      await coord.close();
+    }
+  });
+
+  it("syncProfiles cross-node lock: never bypasses contention, bypasses Redis outage per failureMode", async () => {
+    const server = new FakeRedisServer();
+    const uri = "s3://bucket-prof/dataset";
+    const coord = await makeTestCoordinator(server, uri, { pubsub: false, lockWaitMs: 80 });
+
+    // Lock-level behavior via coordinator + _withClusterLock wrapper on a local store:
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    await store.init();
+    try {
+      // 1) Contention: another holder keeps profiles lock → syncProfiles throws and never writes.
+      injectClusterForTest(store, coord, { enabled: true, lockProfiles: true, failureMode: "bypass" });
+      await coord.runExclusive("profiles", { ttlMs: 5000, waitMs: 0 }, async () => {
+        await expect(store.syncProfiles([{
+          id: "p1", type: "l2", filename: "a.md", content: "x", contentMd5: "h", version: 1, createdAtMs: 1, updatedAtMs: 1,
+        }])).rejects.toThrow(/busy after wait timeout/);
+      });
+      expect((await store.queryProfiles({})).length).toBe(0);
+
+      // 2) Redis outage with failureMode: "bypass" → falls back to local lock + DB write and succeeds.
+      server.failCommands = true;
+      await store.syncProfiles([{
+        id: "p1", type: "l2", filename: "a.md", content: "fallback-ok", contentMd5: "h", version: 1, createdAtMs: 1, updatedAtMs: 1,
+      }]);
+      const rows = await store.queryProfiles({});
+      expect(rows).toHaveLength(1);
+      expect(rows[0].content).toBe("fallback-ok");
+
+      // 3) Redis outage with failureMode: "fail" → rejects.
+      injectClusterForTest(store, coord, { enabled: true, lockProfiles: true, failureMode: "fail" });
+      await expect(store.syncProfiles([{
+        id: "p2", type: "l2", filename: "b.md", content: "y", contentMd5: "h", version: 1, createdAtMs: 1, updatedAtMs: 1,
+      }])).rejects.toThrow(/failureMode=fail/);
+    } finally {
+      store.close();
+      await coord.close();
+    }
+  });
+
+  it("Pub/Sub change notices use a dedicated subscription connection and ignore self-origin", async () => {
+    const server = new FakeRedisServer();
+    const uri = "s3://bucket-pubsub/dataset";
+    const cmdClientA = new FakeRedisClient(server);
+    const { LanceRedisCoordinator } = await import("./redis-coordination.js");
+    const ca = new LanceRedisCoordinator({ uri, options: baseClusterOpts, client: asRedisLike(cmdClientA) });
+    await ca.init();
+    const cb = await makeTestCoordinator(server, uri, { pubsub: true });
+    const cbOther = await makeTestCoordinator(server, "s3://bucket-pubsub/other-dataset", { pubsub: true });
+
+    const receivedB: number[] = [];
+    let receivedOther = 0;
+    cb.onChangeNotice((gen) => receivedB.push(gen));
+    cbOther.onChangeNotice(() => { receivedOther += 1; });
+
+    try {
+      // ca receives its OWN writes? Should be ignored by self-origin check.
+      let selfReceived = 0;
+      ca.onChangeNotice(() => { selfReceived += 1; });
+
+      expect(cmdClientA.subscribeCalls).toBe(0); // command client never runs SUBSCRIBE
+      ca.publishChange(42);
+      await sleep(60);
+      expect(receivedB).toEqual([42]);
+      expect(selfReceived).toBe(0);
+      expect(receivedOther).toBe(0);
+    } finally {
+      await ca.close();
+      await cb.close();
+      await cbOther.close();
+    }
+  });
+
+  it("owned Redis connections and subscriptions are closed on close()", async () => {
+    const server = new FakeRedisServer();
+    const c1 = new FakeRedisClient(server);
+    const { LanceRedisCoordinator } = await import("./redis-coordination.js");
+    const coord = new LanceRedisCoordinator({ uri: "s3://b/d", options: baseClusterOpts, client: asRedisLike(c1) });
+    await coord.init();
+    const subClient = server.clients.find((c) => c !== c1)!;
+    expect(subClient).toBeTruthy();
+
+    await coord.close();
+    expect(subClient.closed).toBe(true);
+    expect(c1.closed).toBe(false); // injected client not owned → not quit
+    // Close is idempotent.
+    await coord.close();
   });
 });

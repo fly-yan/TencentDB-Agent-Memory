@@ -20,6 +20,7 @@ import { MongoMemoryStore } from "./mongodb/memory-store.js";
 import { getSharedMongoClientPool } from "./mongodb/client-pool.js";
 import { LanceMemoryStore } from "./lancedb/memory-store.js";
 import { resolveLanceAutoOptimize } from "./lancedb/maintenance.js";
+import { resolveLanceClusterOptions } from "./lancedb/redis-coordination.js";
 import {
   isRemoteLanceUri,
   resolveLanceConnectionConfig,
@@ -162,6 +163,7 @@ export function createStoreBundle(
         storageOptions: lanceConn.storageOptions,
         readConsistencyIntervalMs: lanceConn.readConsistencyIntervalMs,
         autoOptimize: resolveLanceAutoOptimize(config.lancedb),
+        cluster: resolveLanceClusterOptions(config.lancedb?.cluster),
         logger,
       });
 

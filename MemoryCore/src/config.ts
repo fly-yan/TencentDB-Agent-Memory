@@ -263,6 +263,30 @@ export interface LanceDbConfig {
    * Omitted by default → automatic maintenance never prunes old versions.
    */
   optimizeCleanupOlderThanDays?: number;
+  /** Optional cross-node Redis coordination for cluster deployments sharing remote storage. Default off. */
+  cluster?: LanceClusterConfig;
+}
+
+/** Cross-node Redis coordination config for shared object-storage LanceDB (multi-node only). */
+export interface LanceClusterConfig {
+  /** Enable cross-node coordination. Default false. */
+  enabled?: boolean;
+  /** Optional Redis URL override (default: existing project REDIS_HOST/PORT/PASSWORD/DB env). */
+  redisUrl?: string;
+  redisHost?: string;
+  redisPort?: number;
+  redisPassword?: string;
+  redisDb?: number;
+  /** Key/channel prefix (default `${REDIS_KEY_PREFIX ?? "tdai_memory_v2"}:lancedb`). */
+  keyPrefix?: string;
+  lockProfiles?: boolean;
+  lockWrites?: boolean;
+  lockTtlMs?: number;
+  lockWaitMs?: number;
+  failureMode?: "fail" | "bypass";
+  pubsub?: boolean;
+  refreshDebounceMs?: number;
+  publishThrottleMs?: number;
 }
 
 /** Report settings — controls metric/event reporting. */
@@ -665,6 +689,37 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
   const lancedbOptimizeAfterWrites = num(lancedbGroup, "optimizeAfterWrites");
   const lancedbOptimizeIntervalMs = num(lancedbGroup, "optimizeIntervalMs");
   const lancedbOptimizeCleanupDays = num(lancedbGroup, "optimizeCleanupOlderThanDays");
+  const clusterGroup = obj(lancedbGroup, "cluster");
+  const hasClusterGroup = Object.keys(clusterGroup).length > 0;
+  const clusterFailureMode = optStr(clusterGroup, "failureMode");
+  const clusterConfig: LanceClusterConfig | undefined = hasClusterGroup
+    ? {
+        ...(bool(clusterGroup, "enabled") !== undefined ? { enabled: bool(clusterGroup, "enabled") } : {}),
+        ...(optStr(clusterGroup, "redisUrl") ? { redisUrl: optStr(clusterGroup, "redisUrl") } : {}),
+        ...(optStr(clusterGroup, "redisHost") ? { redisHost: optStr(clusterGroup, "redisHost") } : {}),
+        ...(num(clusterGroup, "redisPort") !== undefined ? { redisPort: num(clusterGroup, "redisPort") } : {}),
+        ...(optStr(clusterGroup, "redisPassword") ? { redisPassword: optStr(clusterGroup, "redisPassword") } : {}),
+        ...(num(clusterGroup, "redisDb") !== undefined ? { redisDb: num(clusterGroup, "redisDb") } : {}),
+        ...(optStr(clusterGroup, "keyPrefix") ? { keyPrefix: optStr(clusterGroup, "keyPrefix") } : {}),
+        ...(bool(clusterGroup, "lockProfiles") !== undefined ? { lockProfiles: bool(clusterGroup, "lockProfiles") } : {}),
+        ...(bool(clusterGroup, "lockWrites") !== undefined ? { lockWrites: bool(clusterGroup, "lockWrites") } : {}),
+        ...(num(clusterGroup, "lockTtlMs") !== undefined ? { lockTtlMs: num(clusterGroup, "lockTtlMs") } : {}),
+        ...(num(clusterGroup, "lockWaitMs") !== undefined ? { lockWaitMs: num(clusterGroup, "lockWaitMs") } : {}),
+        ...(clusterFailureMode === "fail" || clusterFailureMode === "bypass" ? { failureMode: clusterFailureMode } : {}),
+        ...(bool(clusterGroup, "pubsub") !== undefined ? { pubsub: bool(clusterGroup, "pubsub") } : {}),
+        ...(num(clusterGroup, "refreshDebounceMs") !== undefined ? { refreshDebounceMs: num(clusterGroup, "refreshDebounceMs") } : {}),
+        ...(num(clusterGroup, "publishThrottleMs") !== undefined ? { publishThrottleMs: num(clusterGroup, "publishThrottleMs") } : {}),
+      }
+    : undefined;
+  // Cluster coordination across machines is only valid on shared remote storage.
+  if (clusterConfig?.enabled) {
+    const isRemoteUri = Boolean(lancedbUri && /^[a-z][a-z0-9+.-]*:\/\//i.test(lancedbUri.trim()));
+    if (!isRemoteUri) {
+      throw new Error(
+        'lancedb.cluster.enabled requires memory.lancedb.uri to be a remote shared URI (e.g. "s3://bucket/prefix"); local directories cannot be shared across cluster nodes',
+      );
+    }
+  }
   const hasLanceDbConfig =
     Boolean(lancedbUri) ||
     Object.keys(lancedbStorageOptions).length > 0 ||
@@ -672,7 +727,8 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
     lancedbAutoOptimize !== undefined ||
     lancedbOptimizeAfterWrites !== undefined ||
     lancedbOptimizeIntervalMs !== undefined ||
-    lancedbOptimizeCleanupDays !== undefined;
+    lancedbOptimizeCleanupDays !== undefined ||
+    Boolean(obj(lancedbGroup, "cluster"));
   const lancedbConfig: LanceDbConfig | undefined = hasLanceDbConfig
     ? {
         ...(lancedbUri ? { uri: lancedbUri } : {}),
@@ -690,6 +746,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
         ...(lancedbOptimizeCleanupDays !== undefined && lancedbOptimizeCleanupDays >= 1
           ? { optimizeCleanupOlderThanDays: lancedbOptimizeCleanupDays }
           : {}),
+        ...(clusterConfig ? { cluster: clusterConfig } : {}),
       }
     : undefined;
 
