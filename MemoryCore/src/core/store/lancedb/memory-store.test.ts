@@ -1369,6 +1369,54 @@ describe("LanceMemoryStore concurrent safety & pending reindex", () => {
     s2.close();
   });
 
+  it("reindexAll keeps pendingReindex when an already-refreshed row is rewritten after its vector update", async () => {
+    const dir = freshDir();
+    const ts = new Date().toISOString();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    const r1 = l1("r1", ts, { content: "old-1" });
+    const r2 = l1("r2", ts, { content: "old-2" });
+    await s1.upsertL1(r1, new Float32Array([1, 0, 0]));
+    await s1.upsertL1(r2, new Float32Array([1, 0, 0]));
+    s1.close();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    const info = await s2.init({ provider: "openai", model: "m2" });
+    expect(info.needsReindex).toBe(true);
+
+    let calls = 0;
+    let firstText = "";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+    const reindexPromise = s2.reindexAll(async (text) => {
+      calls += 1;
+      if (calls === 1) firstText = text;
+      if (calls === 2) {
+        enteredResolve();
+        await gate;
+      }
+      return new Float32Array([0, 1, 0]);
+    });
+
+    await entered;
+    // r1 has already been refreshed by the pass, so its text can change after
+    // the update without producing rowsUpdated === 0.
+    const refreshed = firstText === r1.content ? r1 : r2;
+    await s2.upsertL1({ ...refreshed, content: `rewritten-${refreshed.id}` });
+    release();
+
+    const res = await reindexPromise;
+    expect(res.l1Count).toBe(2);
+    expect(s2.hasPendingReindex()).toBe(true);
+
+    const res2 = await s2.reindexAll(async () => new Float32Array([0, 1, 0]));
+    expect(res2.l1Count).toBe(2);
+    expect(s2.hasPendingReindex()).toBe(false);
+    s2.close();
+  });
+
   it("reindexAll keeps pendingReindex when an unembedded L1 row is inserted after the snapshot", async () => {
     const dir = freshDir();
     const ts = new Date().toISOString();
