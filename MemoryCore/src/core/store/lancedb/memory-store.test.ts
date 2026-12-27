@@ -36,9 +36,7 @@ afterEach(() => {
   }
 });
 
-const l0 = (id: string, recordedAt: string, timestamp: number, extra: Record<string, string> = {}) => ({
-  id, sessionKey: "sk", sessionId: id, role: "user", messageText: id, recordedAt, timestamp, ...extra,
-});
+
 const l1 = (id: string, updatedAt: string, extra: Record<string, string> = {}) => ({
   id, content: id, type: "persona" as const, priority: 50, scene_name: "",
   source_message_ids: [], metadata: {}, timestamps: [updatedAt], createdAt: updatedAt, updatedAt,
@@ -2106,4 +2104,246 @@ describe("LanceMemoryStore automatic maintenance (local & single-node S3)", () =
       process.off("unhandledRejection", onUnhandled);
     }
   });
+});
+
+describe("LanceMemoryStore lifecycle and metadata safety regressions", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  async function waitFor(cond: () => boolean, timeoutMs = 4000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error("waitFor timed out");
+      await sleep(20);
+    }
+  }
+
+  it("persists a durable pendingReindex before a vector-column migration fails", async () => {
+    const dir = freshDir();
+    const ts = "2026-01-01T00:00:00.000Z";
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    expect(await s1.upsertL1(l1("a", ts), new Float32Array([1, 0, 0]))).toBe(true);
+    s1.close();
+    await s1.whenClosed();
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 4 });
+    const migration = vi.spyOn(
+      s2 as unknown as { _migrateVectorColumns: (...args: unknown[]) => Promise<void> },
+      "_migrateVectorColumns",
+    ).mockRejectedValueOnce(new Error("simulated vector migration failure"));
+    try {
+      const failed = await s2.init({ provider: "openai", model: "m1" });
+      expect(failed.needsReindex).toBe(false);
+      expect(failed.reason).toContain("simulated vector migration failure");
+      expect(s2.isDegraded()).toBe(true);
+      const marker = JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8")) as {
+        pendingReindex?: boolean;
+        dimensions?: number;
+      };
+      expect(marker.pendingReindex).toBe(true);
+      expect(marker.dimensions).toBe(3);
+    } finally {
+      migration.mockRestore();
+      s2.close();
+      await s2.whenClosed();
+    }
+
+    // The migration never touched the old vectors. Reopening with the original
+    // embedding space must still replay the pending marker instead of trusting
+    // the schema and silently dropping the request to re-embed.
+    const s3 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    try {
+      const reopened = await s3.init({ provider: "openai", model: "m1" });
+      expect(reopened.needsReindex).toBe(true);
+      expect(reopened.reason).toContain("vector dimensions");
+      expect(s3.hasPendingReindex()).toBe(true);
+      const reindexed = await s3.reindexAll(async () => new Float32Array([1, 0, 0]));
+      expect(reindexed.l1Count).toBe(1);
+      expect(s3.hasPendingReindex()).toBe(false);
+    } finally {
+      s3.close();
+      await s3.whenClosed();
+    }
+  });
+
+  it("refuses an unreadable metadata row instead of treating the dataset as legacy", async () => {
+    const dir = freshDir();
+    const ts = "2026-01-01T00:00:00.000Z";
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    expect(await s1.upsertL1(l1("a", ts), new Float32Array([1, 0, 0]))).toBe(true);
+    s1.close();
+    await s1.whenClosed();
+
+    const writer = await lance.connect(dir);
+    try {
+      const meta = await writer.openTable("_memory_meta");
+      await meta
+        .mergeInsert("key")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([{ key: "embedding", payload: "{not-json" }]);
+    } finally {
+      writer.close();
+    }
+
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 4 });
+    try {
+      const result = await s2.init({ provider: "openai", model: "m1" });
+      expect(result.reason).toContain("embedding metadata row is invalid");
+      expect(s2.isDegraded()).toBe(true);
+    } finally {
+      s2.close();
+      await s2.whenClosed();
+    }
+
+    // The old vector column must still be intact: metadata failure is not a
+    // legacy dataset and must never trigger dropColumns(["vector"]).
+    const reader = await lance.connect(dir);
+    try {
+      const table = await reader.openTable("l1_records");
+      const vector = (await table.schema()).fields.find((f) => f.name === "vector");
+      const listSize = (vector?.type as unknown as { listSize?: number } | undefined)?.listSize;
+      expect(listSize).toBe(3);
+      expect(await table.countRows()).toBe(1);
+      const meta = await reader.openTable("_memory_meta");
+      const rows = await meta.query().where("key = 'embedding'").toArray();
+      expect(rows[0]?.payload).toBe("{not-json");
+    } finally {
+      reader.close();
+    }
+  });
+
+  it("clears the durable migration marker on a repair that needs no reindex", async () => {
+    const dir = freshDir();
+    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await s1.init({ provider: "openai", model: "m1" });
+    s1.close();
+    await s1.whenClosed();
+
+    // Simulate a partially repaired schema: metadata already describes 3 dims,
+    // while one table lost its vector column and the dataset is still empty.
+    const conn = await lance.connect(dir);
+    try {
+      const table = await conn.openTable("l1_records");
+      await table.dropColumns(["vector"]);
+    } finally {
+      conn.close();
+    }
+    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    try {
+      const result = await s2.init();
+      expect(result.needsReindex).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "embedding_meta.json"), "utf8"))).toEqual({
+        provider: "openai",
+        model: "m1",
+        dimensions: 3,
+      });
+    } finally {
+      s2.close();
+      await s2.whenClosed();
+    }
+  });
+
+  it("closes a connection that resolves after close() and allows a fresh init", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    const internals = store as unknown as {
+      _loadDeps: () => Promise<{ lance: typeof lance; arrow: unknown }>;
+    };
+    const originalLoad = internals._loadDeps;
+    const deps = await originalLoad.call(store);
+    const realConnect = deps.lance.connect.bind(deps.lance) as (...args: unknown[]) => Promise<lance.Connection>;
+    let releaseConnect!: () => void;
+    const connectGate = new Promise<void>((resolve) => { releaseConnect = resolve; });
+    let markConnected!: () => void;
+    const connected = new Promise<void>((resolve) => { markConnected = resolve; });
+    let holdNext = true;
+    let firstConnection: lance.Connection | undefined;
+    let firstCloseSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const wrappedConnect = async (...args: unknown[]) => {
+      const conn = await realConnect(...args);
+      if (holdNext) {
+        holdNext = false;
+        firstConnection = conn;
+        firstCloseSpy = vi.spyOn(conn, "close");
+        markConnected();
+        await connectGate;
+      }
+      return conn;
+    };
+    const proxy = new Proxy(deps.lance, {
+      get(target, prop) {
+        if (prop === "connect") return wrappedConnect;
+        return Reflect.get(target, prop, target);
+      },
+    }) as unknown as typeof lance;
+    internals._loadDeps = async () => ({ lance: proxy, arrow: deps.arrow });
+
+    const initPromise = store.init();
+    await connected;
+    expect(firstConnection).toBeDefined();
+    store.close();
+    releaseConnect();
+    const result = await initPromise;
+    await store.whenClosed();
+
+    expect(result).toEqual({ needsReindex: false, reason: "lancedb init aborted by close" });
+    expect(firstCloseSpy).toHaveBeenCalledTimes(1);
+    expect((store as unknown as { conn?: lance.Connection }).conn).toBeUndefined();
+    expect(store.isDegraded()).toBe(false);
+
+    // The instance is reusable once the drain has completed.
+    const retry = await store.init();
+    expect(retry.needsReindex).toBe(false);
+    expect(await store.countL0()).toBe(0);
+    store.close();
+    await store.whenClosed();
+  });
+
+  it("waits for an in-flight startup scan and stops it before follow-up stats work", async () => {
+    const { LanceAutoMaintenance } = await import("./maintenance.js");
+    let releaseScan!: () => void;
+    const scanGate = new Promise<void>((resolve) => { releaseScan = resolve; });
+    let scanEntered = false;
+    let statsCalls = 0;
+    const fakeTable = {
+      listIndices: async () => {
+        scanEntered = true;
+        await scanGate;
+        return [{ name: "l1_fts", indexType: "FTS", columns: ["fts_text"] }];
+      },
+      indexStats: async () => {
+        statsCalls += 1;
+        return { numUnindexedRows: 10, numIndexedRows: 0, indexType: "FTS" };
+      },
+    } as unknown as lance.Table;
+    const optimizeSpy = vi.fn(async () => ({ optimizedTables: [], failedTables: [] }));
+    const scheduler = new LanceAutoMaintenance({
+      config: { afterWrites: 5, intervalMs: 0, minIntervalMs: 0, retryDelayMs: 20 },
+      getWriteGeneration: () => 0,
+      canRun: () => true,
+      isReindexing: () => false,
+      runOptimize: optimizeSpy,
+      getHotTables: () => [["l1_records", fakeTable]],
+    });
+    try {
+      scheduler.start();
+      await waitFor(() => scanEntered);
+      scheduler.stop();
+      let idleResolved = false;
+      const idle = scheduler.waitForIdle().then(() => { idleResolved = true; });
+      await sleep(30);
+      expect(idleResolved).toBe(false);
+      releaseScan();
+      await idle;
+      expect(statsCalls).toBe(0);
+      expect(optimizeSpy).not.toHaveBeenCalled();
+    } finally {
+      releaseScan();
+      scheduler.stop();
+    }
+  });
+});
+
+const l0 = (id: string, recordedAt: string, timestamp: number, extra: Record<string, string> = {}) => ({
+  id, sessionKey: "sk", sessionId: id, role: "user", messageText: id, recordedAt, timestamp, ...extra,
 });

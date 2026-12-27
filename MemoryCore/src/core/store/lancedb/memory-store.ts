@@ -145,6 +145,8 @@ export class LanceMemoryStore implements IMemoryStore {
   private maintenanceQueue: Promise<void> = Promise.resolve();
   private closing = false;
   private closePromise?: Promise<void>;
+  /** Incremented by close(); async init work from an older generation must not publish state. */
+  private lifecycleGeneration = 0;
 
   constructor(opts: LanceMemoryStoreOptions) {
     this.uri = opts.uri;
@@ -257,13 +259,30 @@ export class LanceMemoryStore implements IMemoryStore {
     return next;
   }
 
+  private _isLifecycleCurrent(generation: number): boolean {
+    return this.lifecycleGeneration === generation && !this.closing;
+  }
+
+  private _assertLifecycleCurrent(generation: number): void {
+    if (!this._isLifecycleCurrent(generation)) {
+      throw new Error(`${TAG} initialization interrupted by close()`);
+    }
+  }
+
   init(providerInfo?: EmbeddingProviderInfo): MaybePromise<StoreInitResult> {
     if (!this.initPromise) {
       this.embeddingInfo = providerInfo;
-      const attempt = this._init().catch((err) => {
+      const generation = this.lifecycleGeneration;
+      const attempt = this._init(generation).catch((err) => {
+        if (!this._isLifecycleCurrent(generation)) {
+          return { needsReindex: false, reason: "lancedb init aborted by close" };
+        }
         try {
           this.conn?.close();
         } catch { /* already closed */ }
+        this.autoMaintenance?.stop();
+        this.autoMaintenance = undefined;
+        this.reindexInFlight = false;
         this.conn = undefined;
         this.l1 = undefined;
         this.l0 = undefined;
@@ -286,11 +305,12 @@ export class LanceMemoryStore implements IMemoryStore {
     return this.initPromise;
   }
 
-  private async _init(): Promise<StoreInitResult> {
+  private async _init(generation: number): Promise<StoreInitResult> {
     if (this.closePromise) await this.closePromise;
-    this.closing = false;
+    this._assertLifecycleCurrent(generation);
     this.degraded = false;
     const { lance } = await this._loadDeps();
+    this._assertLifecycleCurrent(generation);
     if (!this.isRemote) {
       fs.mkdirSync(this.uri, { recursive: true });
     }
@@ -307,27 +327,45 @@ export class LanceMemoryStore implements IMemoryStore {
     if (effectiveConsistencyMs !== undefined && effectiveConsistencyMs >= 0) {
       connectOpts.readConsistencyInterval = effectiveConsistencyMs / 1000;
     }
-    this.conn = Object.keys(connectOpts).length > 0
+    const conn = Object.keys(connectOpts).length > 0
       ? await lance.connect(this.uri, connectOpts)
       : await lance.connect(this.uri);
+    if (!this._isLifecycleCurrent(generation)) {
+      try { conn.close(); } catch { /* already closed */ }
+      this._assertLifecycleCurrent(generation);
+    }
+    this.conn = conn;
 
-    this.l1 = await this._openOrCreateTable(L1_TABLE, () => this._createL1());
-    this.l0 = await this._openOrCreateTable(L0_TABLE, () => this._createL0());
-    this.profiles = await this._openOrCreateTable(PROFILE_TABLE, () => this._createProfiles());
-    this.metaTable = await this._openOrCreateTable(
+    const l1 = await this._openOrCreateTable(conn, L1_TABLE, () => this._createL1(conn), generation);
+    this._assertLifecycleCurrent(generation);
+    this.l1 = l1;
+    const l0 = await this._openOrCreateTable(conn, L0_TABLE, () => this._createL0(conn), generation);
+    this._assertLifecycleCurrent(generation);
+    this.l0 = l0;
+    const profiles = await this._openOrCreateTable(conn, PROFILE_TABLE, () => this._createProfiles(conn), generation);
+    this._assertLifecycleCurrent(generation);
+    this.profiles = profiles;
+    const metaTable = await this._openOrCreateTable(
+      conn,
       EMBEDDING_META_TABLE,
-      () => this._createMetaTable(),
+      () => this._createMetaTable(conn),
+      generation,
     );
+    this._assertLifecycleCurrent(generation);
+    this.metaTable = metaTable;
 
     // Reconcile the on-disk vector column with the configured embedding space
     // before advertising capabilities: a changed embedding requires re-indexing.
-    const embedding = await this._reconcileEmbedding(this.embeddingInfo);
+    const embedding = await this._reconcileEmbedding(this.embeddingInfo, generation);
+    this._assertLifecycleCurrent(generation);
 
     // Ensure FTS indices exist (idempotent-ish: check existing indices first).
     // Only advertise FTS when *both* tables have a usable index — a failed
     // index must not be overwritten by an unconditional `true` here.
-    const l1Fts = await this._ensureFtsIndex(this.l1, FTS_COLUMN);
-    const l0Fts = await this._ensureFtsIndex(this.l0, FTS_COLUMN);
+    const l1Fts = await this._ensureFtsIndex(l1, FTS_COLUMN, generation);
+    this._assertLifecycleCurrent(generation);
+    const l0Fts = await this._ensureFtsIndex(l0, FTS_COLUMN, generation);
+    this._assertLifecycleCurrent(generation);
     this.ftsAvailable = l1Fts && l0Fts;
 
     // Start automatic maintenance only once init fully succeeded.
@@ -362,17 +400,31 @@ export class LanceMemoryStore implements IMemoryStore {
    */
   private async _reconcileEmbedding(
     providerInfo?: EmbeddingProviderInfo,
+    generation?: number,
   ): Promise<{ needsReindex: boolean; reason?: string }> {
+    const lifecycle = generation ?? this.lifecycleGeneration;
+    const l1 = this.l1;
+    const l0 = this.l0;
     const saved = await this.embeddingMeta.read();
-    const hasData = (((await this.l1?.countRows()) ?? 0) + ((await this.l0?.countRows()) ?? 0)) > 0;
+    this._assertLifecycleCurrent(lifecycle);
+    let hasData = false;
+    if (l1 || l0) {
+      const l1Count = l1 ? await l1.countRows() : 0;
+      this._assertLifecycleCurrent(lifecycle);
+      const l0Count = l0 ? await l0.countRows() : 0;
+      this._assertLifecycleCurrent(lifecycle);
+      hasData = l1Count + l0Count > 0;
+    }
     const reasons: string[] = [];
     let needsReindex = false;
 
-    const existingDims = await this._actualVectorDims();
+    const existingDims = await this._actualVectorDims(l1, l0, lifecycle);
+    this._assertLifecycleCurrent(lifecycle);
     const schemaMatches = existingDims.every((d) => d === this.dimensions);
+    let migrationRequired = false;
     if (!schemaMatches) {
       reasons.push(`vector dimensions: [${existingDims.join(", ")}] → ${this.dimensions}`);
-      await this._migrateVectorColumns();
+      migrationRequired = true;
       if (this.dimensions > 0 && hasData) needsReindex = true;
     }
 
@@ -384,9 +436,9 @@ export class LanceMemoryStore implements IMemoryStore {
       const metaChanged = saved !== null && !sameSpace;
       const legacy = saved === null && hasData;
       if ((metaChanged || legacy) && this.dimensions > 0) {
-        // If the schema already changed above, the column was just recreated
-        // with null vectors — no need to clear it a second time.
-        if (schemaMatches) await this._migrateVectorColumns();
+        // Different embedding space: the old vectors cannot be reused even if
+        // the column width happens to match.
+        migrationRequired = true;
         needsReindex = true;
         reasons.push(metaChanged
           ? `embedding changed: ${saved.provider ?? "?"}/${saved.model ?? "?"} → ${providerInfo.provider}/${providerInfo.model}`
@@ -404,6 +456,22 @@ export class LanceMemoryStore implements IMemoryStore {
       ? { pendingReindex: true as const, ...(reason ? { pendingReason: reason } : {}) }
       : {};
 
+    if (migrationRequired) {
+      // Dropping/recreating the vector column destroys data. Persist a durable
+      // pending marker BEFORE touching either table so a crash or failed final
+      // metadata write cannot turn a half-migrated table into fresh, empty vectors.
+      await this.embeddingMeta.write({
+        ...(saved?.provider !== undefined ? { provider: saved.provider } : {}),
+        ...(saved?.model !== undefined ? { model: saved.model } : {}),
+        dimensions: existingDims[0] ?? saved?.dimensions ?? this.dimensions,
+        pendingReindex: true,
+        pendingReason: reason ?? "vector column migration pending",
+      });
+      this._assertLifecycleCurrent(lifecycle);
+      await this._migrateVectorColumns(l1, l0, lifecycle);
+      this._assertLifecycleCurrent(lifecycle);
+    }
+
     if (providerInfo) {
       await this.embeddingMeta.write({
         provider: providerInfo.provider,
@@ -412,6 +480,7 @@ export class LanceMemoryStore implements IMemoryStore {
         ...pending,
       });
     } else if (
+      migrationRequired ||
       saved === null ||
       saved.dimensions !== this.dimensions ||
       Boolean(saved.pendingReindex) !== needsReindex
@@ -435,11 +504,16 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   /** Width of the `vector` column in the existing tables (0 when absent). */
-  private async _actualVectorDims(): Promise<number[]> {
+  private async _actualVectorDims(
+    l1: Table | undefined,
+    l0: Table | undefined,
+    generation: number,
+  ): Promise<number[]> {
     const dims: number[] = [];
-    for (const table of [this.l1, this.l0]) {
+    for (const table of [l1, l0]) {
       if (!table) continue;
       const field = (await table.schema()).fields.find((f) => f.name === "vector");
+      this._assertLifecycleCurrent(generation);
       if (!field) {
         dims.push(0);
         continue;
@@ -460,13 +534,20 @@ export class LanceMemoryStore implements IMemoryStore {
    * configured dimensions. Re-embedding happens through `reindexAll`; until
    * then affected rows carry null vectors and are skipped by vector search.
    */
-  private async _migrateVectorColumns(): Promise<void> {
+  private async _migrateVectorColumns(
+    l1: Table | undefined,
+    l0: Table | undefined,
+    generation: number,
+  ): Promise<void> {
     const { arrow } = await this._loadDeps();
-    for (const table of [this.l1, this.l0]) {
+    this._assertLifecycleCurrent(generation);
+    for (const table of [l1, l0]) {
       if (!table) continue;
       const fields = (await table.schema()).fields;
+      this._assertLifecycleCurrent(generation);
       if (fields.some((f) => f.name === "vector")) {
         await table.dropColumns(["vector"]);
+        this._assertLifecycleCurrent(generation);
       }
       if (this.dimensions > 0) {
         const vectorType = new arrow.FixedSizeList(
@@ -474,6 +555,7 @@ export class LanceMemoryStore implements IMemoryStore {
           new arrow.Field("item", new arrow.Float32(), true),
         );
         await table.addColumns(new arrow.Field("vector", vectorType, true));
+        this._assertLifecycleCurrent(generation);
       }
     }
   }
@@ -490,16 +572,20 @@ export class LanceMemoryStore implements IMemoryStore {
    * retries both `openTable` and `createFn` inside one unified backoff loop.
    */
   private async _openOrCreateTable(
+    conn: Connection,
     name: string,
     createFn: () => Promise<Table>,
+    generation: number,
   ): Promise<Table> {
     let lastErr: unknown;
     for (let attempt = 0; attempt < TABLE_OPEN_CREATE_MAX_ATTEMPTS; attempt++) {
+      this._assertLifecycleCurrent(generation);
       try {
-        return await this.conn!.openTable(name);
+        return await conn.openTable(name);
       } catch (openErr) {
         lastErr = openErr;
       }
+      this._assertLifecycleCurrent(generation);
       try {
         return await createFn();
       } catch (createErr) {
@@ -536,7 +622,7 @@ export class LanceMemoryStore implements IMemoryStore {
     return new arrow.Schema(fields);
   }
 
-  private async _createL1(): Promise<Table> {
+  private async _createL1(conn: Connection): Promise<Table> {
     const schema = await this._buildSchema(
       [
         ["record_id", "utf8"],
@@ -561,10 +647,10 @@ export class LanceMemoryStore implements IMemoryStore {
       ],
       true,
     );
-    return await this.conn!.createEmptyTable(L1_TABLE, schema, { mode: "create" });
+    return await conn.createEmptyTable(L1_TABLE, schema, { mode: "create" });
   }
 
-  private async _createL0(): Promise<Table> {
+  private async _createL0(conn: Connection): Promise<Table> {
     const schema = await this._buildSchema(
       [
         ["record_id", "utf8"],
@@ -582,10 +668,10 @@ export class LanceMemoryStore implements IMemoryStore {
       ],
       true,
     );
-    return await this.conn!.createEmptyTable(L0_TABLE, schema, { mode: "create" });
+    return await conn.createEmptyTable(L0_TABLE, schema, { mode: "create" });
   }
 
-  private async _createProfiles(): Promise<Table> {
+  private async _createProfiles(conn: Connection): Promise<Table> {
     const schema = await this._buildSchema(
       [
         ["id", "utf8"],
@@ -603,10 +689,10 @@ export class LanceMemoryStore implements IMemoryStore {
       ],
       false,
     );
-    return await this.conn!.createEmptyTable(PROFILE_TABLE, schema, { mode: "create" });
+    return await conn.createEmptyTable(PROFILE_TABLE, schema, { mode: "create" });
   }
 
-  private async _createMetaTable(): Promise<Table> {
+  private async _createMetaTable(conn: Connection): Promise<Table> {
     const schema = await this._buildSchema(
       [
         ["key", "utf8"],
@@ -614,12 +700,13 @@ export class LanceMemoryStore implements IMemoryStore {
       ],
       false,
     );
-    return await this.conn!.createEmptyTable(EMBEDDING_META_TABLE, schema, { mode: "create" });
+    return await conn.createEmptyTable(EMBEDDING_META_TABLE, schema, { mode: "create" });
   }
 
-  private async _ensureFtsIndex(table: Table, column: string): Promise<boolean> {
+  private async _ensureFtsIndex(table: Table, column: string, generation: number): Promise<boolean> {
     const hasFts = async (): Promise<boolean> => {
       const indices = await table.listIndices();
+      this._assertLifecycleCurrent(generation);
       // LanceDB reports FTS indices as `indexType: "FTS"`; accept the older
       // "inverted" spelling too so existing datasets are recognized as well.
       return indices.some(
@@ -630,25 +717,33 @@ export class LanceMemoryStore implements IMemoryStore {
     };
     try {
       const { lance } = await this._loadDeps();
+      this._assertLifecycleCurrent(generation);
       await this._refreshTable(table, true);
       if (await hasFts()) return true;
       await this._withCommitRetry(
         `createFtsIndex(${column})`,
         async () => {
           await this._refreshTable(table, true);
+          this._assertLifecycleCurrent(generation);
           if (await hasFts()) return;
           await table.createIndex(column, { config: lance.Index.fts() });
+          this._assertLifecycleCurrent(generation);
         },
         FTS_INDEX_MAX_RETRIES,
       );
       return true;
     } catch (err) {
+      if (!this._isLifecycleCurrent(generation)) throw err;
       // Another concurrent cold-start node may have finished creating the FTS index
       // right as our attempt failed — refresh once more before declaring unavailable.
       try {
         await this._refreshTable(table, true);
+        this._assertLifecycleCurrent(generation);
         if (await hasFts()) return true;
-      } catch { /* ignore */ }
+      } catch {
+        if (!this._isLifecycleCurrent(generation)) throw err;
+        /* ignore */
+      }
       this.logger?.warn?.(
         `${TAG} FTS index unavailable: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -677,10 +772,13 @@ export class LanceMemoryStore implements IMemoryStore {
   close(): void {
     if (this.closing) return;
     this.closing = true;
+    this.lifecycleGeneration += 1;
+    const generation = this.lifecycleGeneration;
     // Stop timers and block new auto passes synchronously.
     this.autoMaintenance?.stop();
     const maintenance = this.autoMaintenance;
     const connToClose = this.conn;
+    const initAtClose = this.initPromise;
     // Snapshot the maintenance gate synchronously: closing=true prevents any new
     // optimize/reindex tasks from enqueuing after this point, so awaiting this
     // barrier drains everything that was already queued or running. close() never
@@ -699,15 +797,16 @@ export class LanceMemoryStore implements IMemoryStore {
     this.embeddingInfo = undefined;
     this.embeddingMeta.reset();
     const drain = (async (): Promise<void> => {
+      await Promise.allSettled([initAtClose, maintenance?.waitForIdle(), barrier]);
       try {
-        await Promise.all([maintenance?.waitForIdle(), barrier]);
-      } catch { /* background drain never rejects */ }
-      try {
+        if (generation === this.lifecycleGeneration) this.embeddingMeta.reset();
         connToClose?.close();
       } catch { /* already closed */ }
-      this.autoMaintenance = undefined;
-      this.reindexInFlight = false;
-      this.closing = false;
+      if (generation === this.lifecycleGeneration) {
+        this.autoMaintenance = undefined;
+        this.reindexInFlight = false;
+        this.closing = false;
+      }
     })();
     this.closePromise = drain;
   }

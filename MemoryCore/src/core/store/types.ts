@@ -608,6 +608,8 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
   isDegraded(): boolean;
   getCapabilities(): StoreCapabilities;
   close(): void;
+  /** Optional async drain: resolves once a sync `close()` actually released resources. */
+  whenClosed?(): Promise<void>;
 
   // ── L1 Write ─────────────────────────────────────────────
 

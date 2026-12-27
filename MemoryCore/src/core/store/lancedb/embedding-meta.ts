@@ -97,15 +97,21 @@ export class LanceEmbeddingMetaStore {
         if (rows.length > 0) {
           const payload = rows[0].payload;
           const parsed = parseLanceEmbeddingMeta(typeof payload === "string" ? payload : "");
-          if (parsed) {
-            this.cached = parsed;
-            return parsed;
+          if (!parsed) {
+            const message = `${TAG} embedding metadata row is invalid; refusing to treat it as a legacy dataset`;
+            this.logger?.warn?.(message);
+            throw new Error(message);
           }
+          this.cached = parsed;
+          return parsed;
         }
       } catch (err) {
         this.logger?.warn?.(
           `${TAG} failed to read embedding metadata table: ${err instanceof Error ? err.message : String(err)}`,
         );
+        // Returning null here would enter the "legacy dataset without metadata"
+        // path and migrate/drop the vector column. Surface storage failures instead.
+        throw err;
       }
     }
     // Backward compatibility: migrate legacy local embedding_meta.json into `_memory_meta`.

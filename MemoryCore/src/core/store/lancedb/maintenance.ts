@@ -160,6 +160,8 @@ export class LanceAutoMaintenance {
   private writeBackoffStep = 0;
 
   private currentPass: Promise<void> | null = null;
+  /** In-flight startup listIndices/indexStats scan; absent currentPass until a pass starts. */
+  private startupCheck: Promise<void> | null = null;
 
   constructor(private readonly deps: LanceAutoMaintenanceDeps) {
     const cfg = deps.config ?? {};
@@ -192,10 +194,10 @@ export class LanceAutoMaintenance {
     this.intervalTimer.cancel();
   }
 
-  /** Resolves once no automatic pass is still executing. */
+  /** Resolves once no automatic pass or startup scan is still executing. */
   async waitForIdle(): Promise<void> {
-    while (this.currentPass) {
-      await this.currentPass;
+    while (this.currentPass || this.startupCheck) {
+      await Promise.allSettled([this.currentPass, this.startupCheck]);
     }
   }
 
@@ -326,7 +328,16 @@ export class LanceAutoMaintenance {
     }
   }
 
-  private async runStartupCatchUpAttempt(): Promise<void> {
+  private runStartupCatchUpAttempt(): Promise<void> {
+    if (this.startupCheck) return this.startupCheck;
+    const check = this.performStartupCatchUpAttempt().finally(() => {
+      if (this.startupCheck === check) this.startupCheck = null;
+    });
+    this.startupCheck = check;
+    return check;
+  }
+
+  private async performStartupCatchUpAttempt(): Promise<void> {
     if (this.stopped) return;
     if (!this.deps.canRun() || this.deps.isReindexing()) {
       this.startupBackoffStep += 1;
@@ -339,9 +350,11 @@ export class LanceAutoMaintenance {
         if (this.stopped) return;
         if (!table) continue;
         const indices = await table.listIndices();
+        if (this.stopped) return;
         const ftsIndices = indices.filter((i) => i.indexType.toLowerCase().includes("fts"));
         for (const idx of ftsIndices) {
           const stats = await table.indexStats(idx.name);
+          if (this.stopped) return;
           unindexed += stats?.numUnindexedRows ?? 0;
         }
       }
@@ -360,6 +373,7 @@ export class LanceAutoMaintenance {
         this.startupNextAttemptAt = Date.now() + this.backoffDelay(this.startupBackoffStep);
       }
     } catch (err) {
+      if (this.stopped) return;
       // Transient indexStats failures retry with backoff instead of being lost.
       this.deps.logger?.debug?.(
         `${TAG} startup unindexed-row check deferred: ${err instanceof Error ? err.message : String(err)}`,

@@ -773,6 +773,7 @@ export class StorePool {
       }
       try {
         await entry.pooledStore.store.close();
+        await entry.pooledStore.store.whenClosed?.();
         this.logger.debug?.(`${TAG} Closed store for ${instanceId} (after ${this.graceCloseDelayMs}ms grace)`);
       } catch (e) {
         this.logger.warn(`${TAG} Error closing store for ${instanceId}: ${e}`);
