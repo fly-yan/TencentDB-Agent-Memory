@@ -267,6 +267,13 @@ memory:
 
 也可通过环境变量配置（YAML 显式项优先）：`LANCEDB_URI`、`LANCEDB_S3_ENDPOINT`、`LANCEDB_S3_REGION`、`LANCEDB_S3_ACCESS_KEY_ID`、`LANCEDB_S3_SECRET_ACCESS_KEY`、`LANCEDB_S3_SESSION_TOKEN`、`LANCEDB_S3_ALLOW_HTTP`、`LANCEDB_S3_VIRTUAL_HOSTED_STYLE`、`LANCEDB_READ_CONSISTENCY_INTERVAL_MS`。
 
+**单机自动表维护（本地盘与单机 S3 默认开启，无需 Redis）**：LanceDB Embedded 没有后台压缩线程，小写入会产生碎片 fragment 和未索引尾部。单机部署只有一个写进程，因此后端内置进程内自动维护（`ManagedTimer`）：
+- 累计 `optimizeAfterWrites`（默认 50）次写事务后后台触发一次**纯索引折叠/碎片合并**（只作用于 `l1`/`l0` 两表，绝不删除历史版本）；
+- 每 `optimizeIntervalMs`（默认 6 小时，`<=0` 关闭定时器）做一次低频兜底，期间无新写入则跳过；只有显式配置 `optimizeCleanupOlderThanDays`（≥1 天）时，定时那一趟才会清理旧版本；
+- 启动时自动检查 FTS 未索引积压并在后台补偿；与 `reindexAll` 互斥避让，`close()` 自动停止。
+- 配置项（`memory.lancedb`）：`autoOptimize`（默认 `true`）、`optimizeAfterWrites`（默认 `50`）、`optimizeIntervalMs`（默认 `21600000`）、`optimizeCleanupOlderThanDays`（默认不设置=不清理版本）。多副本共享同一对象存储前缀时不能依赖各自本地计数触发，需等后续集群协调方案。
+
+
 > **对象存储部署注意事项**：
 > - **多节点写入**：Embedded + S3 推荐**单写多读**或按 `service_id` 粘性路由到固定节点；虽然写路径已内置 Commit Conflict 指数退避重试，但高频多节点并发写仍会产生重试开销，且底层 S3 / MinIO 需支持 Conditional Put（`If-None-Match`）。
 > - **Profile 首次创建**：LanceDB 不强制 profile 主键唯一，首次创建 profile 不保证跨节点互斥；多副本部署必须按租户（`service_id`）粘性路由到固定节点，避免并发首次写入产生重复行。

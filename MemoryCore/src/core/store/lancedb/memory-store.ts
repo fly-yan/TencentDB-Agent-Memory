@@ -68,6 +68,14 @@ import {
 import { ftsText, isolationWhere, l0WhereParts, l1WhereParts, lit, whereFrom } from "./sql.js";
 import { EMBEDDING_META_TABLE, LanceEmbeddingMetaStore } from "./embedding-meta.js";
 import { reindexTables } from "./reindex.js";
+import {
+  type LanceAutoOptimizeOptions,
+  type LanceOptimizeOptions,
+  type LanceOptimizeResult,
+  type LanceOptimizeTable,
+  LanceAutoMaintenance,
+  optimizeLanceTables,
+} from "./maintenance.js";
 import { isRemoteLanceUri } from "./uri.js";
 
 const TAG = "[lancedb-store]";
@@ -83,15 +91,7 @@ const FTS_INDEX_MAX_RETRIES = 8;
 /** Default read consistency refresh interval (ms) for remote object-storage URIs. */
 export const DEFAULT_REMOTE_READ_CONSISTENCY_INTERVAL_MS = 5_000;
 
-export interface LanceOptimizeOptions {
-  /** Prune table versions older than this many days (default: LanceDB's 7-day retention). */
-  cleanupOlderThanDays?: number;
-}
-
-export interface LanceOptimizeResult {
-  optimizedTables: string[];
-  failedTables: string[];
-}
+export type { LanceAutoOptimizeOptions, LanceOptimizeOptions, LanceOptimizeResult } from "./maintenance.js";
 
 export function isRetryableCommitConflict(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -107,6 +107,8 @@ export interface LanceMemoryStoreOptions {
   storageOptions?: Record<string, string>;
   /** Optional multi-node read consistency refresh interval in milliseconds. */
   readConsistencyIntervalMs?: number;
+  /** Single-process automatic background maintenance (local or S3 storage). Enabled by default. */
+  autoOptimize?: LanceAutoOptimizeOptions;
   logger?: StoreLogger;
 }
 
@@ -136,6 +138,9 @@ export class LanceMemoryStore implements IMemoryStore {
   private readonly embeddingMeta: LanceEmbeddingMetaStore;
   /** Counts completed L1/L0 writes; a reindex pass is stale when it changes. */
   private writeGeneration = 0;
+  private readonly autoOptimizeOptions?: LanceAutoOptimizeOptions;
+  private autoMaintenance?: LanceAutoMaintenance;
+  private reindexInFlight = false;
 
   constructor(opts: LanceMemoryStoreOptions) {
     this.uri = opts.uri;
@@ -154,6 +159,7 @@ export class LanceMemoryStore implements IMemoryStore {
       retry: (label, fn) => this._withCommitRetry(label, fn),
     });
     this.vecReady = this.dimensions > 0;
+    this.autoOptimizeOptions = opts.autoOptimize;
   }
 
   // ── Lifecycle ────────────────────────────────────────────
@@ -311,6 +317,24 @@ export class LanceMemoryStore implements IMemoryStore {
     const l1Fts = await this._ensureFtsIndex(this.l1, FTS_COLUMN);
     const l0Fts = await this._ensureFtsIndex(this.l0, FTS_COLUMN);
     this.ftsAvailable = l1Fts && l0Fts;
+
+    // Start automatic maintenance only once init fully succeeded.
+    this.autoMaintenance?.stop();
+    if (this.autoOptimizeOptions?.enabled !== false) {
+      this.autoMaintenance = new LanceAutoMaintenance({
+        config: this.autoOptimizeOptions,
+        logger: this.logger,
+        getWriteGeneration: () => this.writeGeneration,
+        canRun: () => Boolean(this.conn) && !this.degraded && !this.hasPendingReindex(),
+        isReindexing: () => this.reindexInFlight,
+        runOptimize: (opts) => this.optimize(opts),
+        getHotTables: () => [
+          [L1_TABLE, this.l1],
+          [L0_TABLE, this.l0],
+        ],
+      });
+      this.autoMaintenance.start();
+    }
     return { needsReindex: embedding.needsReindex, reason: embedding.reason };
   }
 
@@ -653,50 +677,37 @@ export class LanceMemoryStore implements IMemoryStore {
     this.ftsAvailable = false;
     this.degraded = false;
     this.embeddingInfo = undefined;
+    this.autoMaintenance?.stop();
+    this.autoMaintenance = undefined;
+    this.reindexInFlight = false;
   }
 
   /**
    * Run LanceDB table maintenance (compaction + old-version cleanup + incremental
-   * FTS/vector index refresh). Recommended on a schedule or after bulk ingests,
-   * especially on S3/MinIO where Embedded mode has no background compactor.
+   * FTS/vector index refresh). Automatically scheduled by default for single-node
+   * deployments (local or S3); `indexFoldOnly` runs compaction/index fold without pruning.
    */
   async optimize(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
-    const optimizedTables: string[] = [];
-    const failedTables: string[] = [];
-    if (!this.conn || this.degraded) return { optimizedTables, failedTables };
-
-    const optimizeArg =
-      options?.cleanupOlderThanDays !== undefined && options.cleanupOlderThanDays >= 0
-        ? { cleanupOlderThan: new Date(Date.now() - options.cleanupOlderThanDays * 86_400_000) }
-        : undefined;
-
-    const targets: Array<[string, Table | undefined]> = [
-      [L1_TABLE, this.l1],
-      [L0_TABLE, this.l0],
-      [PROFILE_TABLE, this.profiles],
-      [EMBEDDING_META_TABLE, this.metaTable],
+    if (!this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
+    const all: Array<[LanceOptimizeTable, string, Table | undefined]> = [
+      ["L1", L1_TABLE, this.l1],
+      ["L0", L0_TABLE, this.l0],
+      ["profiles", PROFILE_TABLE, this.profiles],
+      ["meta", EMBEDDING_META_TABLE, this.metaTable],
     ];
-
-    for (const [name, table] of targets) {
-      if (!table) continue;
-      const optFn = (table as unknown as { optimize?: (opts?: { cleanupOlderThan?: Date }) => Promise<unknown> }).optimize;
-      if (typeof optFn !== "function") continue;
-      try {
-        await this._withCommitRetry(`optimize(${name})`, () =>
-          optimizeArg ? optFn.call(table, optimizeArg) : optFn.call(table),
-        );
-        optimizedTables.push(name);
-      } catch (err) {
-        failedTables.push(name);
-        this.logger?.warn?.(
-          `${TAG} optimize failed for ${name}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-    return { optimizedTables, failedTables };
+    const filtered = options?.targets
+      ? all.filter(([label]) => options.targets!.includes(label))
+      : all;
+    const tables = filtered.map(([, name, table]) => [name, table] as [string, Table | undefined]);
+    return optimizeLanceTables(tables, options, (label, fn) => this._withCommitRetry(label, fn), this.logger);
   }
 
   // ── Shared helpers ───────────────────────────────────────
+
+  private _noteDataModification(): void {
+    this.writeGeneration += 1;
+    this.autoMaintenance?.noteWrite();
+  }
 
   private async _upsertRow(table: Table | undefined, idField: string, id: string, row: Row): Promise<boolean> {
     if (!table || this.degraded) return false;
@@ -709,7 +720,7 @@ export class LanceMemoryStore implements IMemoryStore {
           .whenNotMatchedInsertAll()
           .execute([row]),
       );
-      this.writeGeneration += 1;
+      this._noteDataModification();
       return true;
     } catch (err) {
       this.logger?.warn?.(`${TAG} upsert failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -738,7 +749,7 @@ export class LanceMemoryStore implements IMemoryStore {
       if (before === 0) return false;
       await this._withCommitRetry(`deleteL1(${recordId})`, () => table.delete(w));
       const after = await table.countRows(w);
-      if (after < before) this.writeGeneration += 1;
+      if (after < before) this._noteDataModification();
       return after < before;
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL1 failed for ${recordId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -755,7 +766,7 @@ export class LanceMemoryStore implements IMemoryStore {
     try {
       const table = this.l1;
       await this._withCommitRetry("deleteL1Batch", () => table.delete(`record_id IN (${ids})${iso}`));
-      this.writeGeneration += 1;
+      this._noteDataModification();
       return true;
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL1Batch failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -781,7 +792,7 @@ export class LanceMemoryStore implements IMemoryStore {
       const table = this.l1;
       await this._withCommitRetry("deleteL1Expired", () => table.delete(expiredWhere));
       const deleted = Math.max(0, total - (await table.countRows()));
-      if (deleted > 0) this.writeGeneration += 1;
+      if (deleted > 0) this._noteDataModification();
       return deleted;
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL1Expired failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -899,7 +910,7 @@ export class LanceMemoryStore implements IMemoryStore {
           values: { vector: Array.from(embedding) },
         }),
       );
-      if (res.rowsUpdated > 0) this.writeGeneration += 1;
+      if (res.rowsUpdated > 0) this._noteDataModification();
       return res.rowsUpdated > 0;
     } catch (err) {
       this.logger?.warn?.(
@@ -938,7 +949,7 @@ export class LanceMemoryStore implements IMemoryStore {
             throw new Error(`${TAG} insertL0Batch duplicate record id: ${str(existing[0].record_id)}`);
           }
           await table.add(rows);
-          this.writeGeneration += 1;
+          this._noteDataModification();
         });
         return records.length;
       } catch (err) {
@@ -963,7 +974,7 @@ export class LanceMemoryStore implements IMemoryStore {
       if (before === 0) return false;
       await this._withCommitRetry(`deleteL0(${recordId})`, () => table.delete(w));
       const after = await table.countRows(w);
-      if (after < before) this.writeGeneration += 1;
+      if (after < before) this._noteDataModification();
       return after < before;
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL0 failed for ${recordId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -989,7 +1000,7 @@ export class LanceMemoryStore implements IMemoryStore {
       const table = this.l0;
       await this._withCommitRetry("deleteL0Expired", () => table.delete(expiredWhere));
       const deleted = Math.max(0, total - (await table.countRows()));
-      if (deleted > 0) this.writeGeneration += 1;
+      if (deleted > 0) this._noteDataModification();
       return deleted;
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL0Expired failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1267,28 +1278,33 @@ export class LanceMemoryStore implements IMemoryStore {
   ): Promise<{ l1Count: number; l0Count: number }> {
     if (!this.conn || !this.vecReady || this.degraded) return { l1Count: 0, l0Count: 0 };
 
-    const generationBefore = this.writeGeneration;
-    const result = await reindexTables(
-      [
-        { table: this.l1, idField: "record_id", textField: "content", layer: "L1" },
-        { table: this.l0, idField: "record_id", textField: "message_text", layer: "L0" },
-      ],
-      embedFn,
-      onProgress,
-      () => Boolean(this.conn) && !this.degraded,
-      <T>(label: string, fn: () => Promise<T>) => this._withCommitRetry(label, fn),
-    );
-    if (!result.interrupted && this.conn && !this.degraded) {
-      if (this.writeGeneration !== generationBefore) {
-        // A write landed after the snapshot, or rewrote a row after its vector
-        // update. Even when every snapshot row updated, the pass may have
-        // missed rows or left stale vectors; keep pendingReindex for a retry.
-        await this.embeddingMeta.markPending("concurrent writes during reindex", this.dimensions);
-      } else {
-        await this.embeddingMeta.clearPending();
+    this.reindexInFlight = true;
+    try {
+      const generationBefore = this.writeGeneration;
+      const result = await reindexTables(
+        [
+          { table: this.l1, idField: "record_id", textField: "content", layer: "L1" },
+          { table: this.l0, idField: "record_id", textField: "message_text", layer: "L0" },
+        ],
+        embedFn,
+        onProgress,
+        () => Boolean(this.conn) && !this.degraded,
+        <T>(label: string, fn: () => Promise<T>) => this._withCommitRetry(label, fn),
+      );
+      if (!result.interrupted && this.conn && !this.degraded) {
+        if (this.writeGeneration !== generationBefore) {
+          // A write landed after the snapshot, or rewrote a row after its vector
+          // update. Even when every snapshot row updated, the pass may have
+          // missed rows or left stale vectors; keep pendingReindex for a retry.
+          await this.embeddingMeta.markPending("concurrent writes during reindex", this.dimensions);
+        } else {
+          await this.embeddingMeta.clearPending();
+        }
       }
+      return { l1Count: result.l1Count, l0Count: result.l0Count };
+    } finally {
+      this.reindexInFlight = false;
     }
-    return { l1Count: result.l1Count, l0Count: result.l0Count };
   }
 
   // ── Optional v2 pagination ───────────────────────────────
@@ -1341,7 +1357,7 @@ export class LanceMemoryStore implements IMemoryStore {
       const before = await table.countRows(w);
       await this._withCommitRetry(`deleteL0BySession(${sid})`, () => table.delete(w));
       const deleted = Math.max(0, before - (await table.countRows(w)));
-      if (deleted > 0) this.writeGeneration += 1;
+      if (deleted > 0) this._noteDataModification();
       return deleted;
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL0BySession failed for ${sid}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1365,7 +1381,7 @@ export class LanceMemoryStore implements IMemoryStore {
         const before = await table.countRows(w);
         await this._withCommitRetry("clearMemoryContent(l0)", () => table.delete(w));
         l0Deleted = Math.max(0, before - (await table.countRows(w)));
-        if (l0Deleted > 0) this.writeGeneration += 1;
+        if (l0Deleted > 0) this._noteDataModification();
       }
       if (this.l1) {
         const table = this.l1;
@@ -1373,7 +1389,7 @@ export class LanceMemoryStore implements IMemoryStore {
         const before = await table.countRows(w);
         await this._withCommitRetry("clearMemoryContent(l1)", () => table.delete(w));
         l1Deleted = Math.max(0, before - (await table.countRows(w)));
-        if (l1Deleted > 0) this.writeGeneration += 1;
+        if (l1Deleted > 0) this._noteDataModification();
       }
       if (this.profiles) {
         const table = this.profiles;

@@ -19,6 +19,7 @@ import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
 import { MongoMemoryStore } from "./mongodb/memory-store.js";
 import { getSharedMongoClientPool } from "./mongodb/client-pool.js";
 import { LanceMemoryStore } from "./lancedb/memory-store.js";
+import { resolveLanceAutoOptimize } from "./lancedb/maintenance.js";
 import {
   isRemoteLanceUri,
   resolveLanceConnectionConfig,
@@ -160,6 +161,7 @@ export function createStoreBundle(
         dimensions: dims,
         storageOptions: lanceConn.storageOptions,
         readConsistencyIntervalMs: lanceConn.readConsistencyIntervalMs,
+        autoOptimize: resolveLanceAutoOptimize(config.lancedb),
         logger,
       });
 

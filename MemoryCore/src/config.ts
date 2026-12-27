@@ -252,6 +252,17 @@ export interface LanceDbConfig {
   storageOptions?: Record<string, string>;
   /** Multi-node read consistency refresh interval in ms (mapped to LanceDB seconds). */
   readConsistencyIntervalMs?: number;
+  /** Enable single-process automatic background optimize(). Defaults to true. */
+  autoOptimize?: boolean;
+  /** Write transactions between automatic index folds (local or single-node S3). Default 50. */
+  optimizeAfterWrites?: number;
+  /** Periodic maintenance interval in ms (low-write fallback). Default 6h; <=0 disables timer. */
+  optimizeIntervalMs?: number;
+  /**
+   * Optional version retention (days) for periodic timer passes ONLY.
+   * Omitted by default → automatic maintenance never prunes old versions.
+   */
+  optimizeCleanupOlderThanDays?: number;
 }
 
 /** Report settings — controls metric/event reporting. */
@@ -650,16 +661,37 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
   }
   const lancedbUri = optStr(lancedbGroup, "uri");
   const lancedbReadConsistencyMs = num(lancedbGroup, "readConsistencyIntervalMs");
-  const lancedbConfig: LanceDbConfig | undefined =
-    lancedbUri || Object.keys(lancedbStorageOptions).length > 0 || lancedbReadConsistencyMs !== undefined
-      ? {
-          ...(lancedbUri ? { uri: lancedbUri } : {}),
-          ...(Object.keys(lancedbStorageOptions).length > 0 ? { storageOptions: lancedbStorageOptions } : {}),
-          ...(lancedbReadConsistencyMs !== undefined && lancedbReadConsistencyMs >= 0
-            ? { readConsistencyIntervalMs: lancedbReadConsistencyMs }
-            : {}),
-        }
-      : undefined;
+  const lancedbAutoOptimize = bool(lancedbGroup, "autoOptimize");
+  const lancedbOptimizeAfterWrites = num(lancedbGroup, "optimizeAfterWrites");
+  const lancedbOptimizeIntervalMs = num(lancedbGroup, "optimizeIntervalMs");
+  const lancedbOptimizeCleanupDays = num(lancedbGroup, "optimizeCleanupOlderThanDays");
+  const hasLanceDbConfig =
+    Boolean(lancedbUri) ||
+    Object.keys(lancedbStorageOptions).length > 0 ||
+    lancedbReadConsistencyMs !== undefined ||
+    lancedbAutoOptimize !== undefined ||
+    lancedbOptimizeAfterWrites !== undefined ||
+    lancedbOptimizeIntervalMs !== undefined ||
+    lancedbOptimizeCleanupDays !== undefined;
+  const lancedbConfig: LanceDbConfig | undefined = hasLanceDbConfig
+    ? {
+        ...(lancedbUri ? { uri: lancedbUri } : {}),
+        ...(Object.keys(lancedbStorageOptions).length > 0 ? { storageOptions: lancedbStorageOptions } : {}),
+        ...(lancedbReadConsistencyMs !== undefined && lancedbReadConsistencyMs >= 0
+          ? { readConsistencyIntervalMs: lancedbReadConsistencyMs }
+          : {}),
+        ...(lancedbAutoOptimize !== undefined ? { autoOptimize: lancedbAutoOptimize } : {}),
+        ...(lancedbOptimizeAfterWrites !== undefined && lancedbOptimizeAfterWrites > 0
+          ? { optimizeAfterWrites: lancedbOptimizeAfterWrites }
+          : {}),
+        ...(lancedbOptimizeIntervalMs !== undefined
+          ? { optimizeIntervalMs: lancedbOptimizeIntervalMs }
+          : {}),
+        ...(lancedbOptimizeCleanupDays !== undefined && lancedbOptimizeCleanupDays >= 1
+          ? { optimizeCleanupOlderThanDays: lancedbOptimizeCleanupDays }
+          : {}),
+      }
+    : undefined;
 
   const memoryCleanup: MemoryCleanupConfig = {
     retentionDays,

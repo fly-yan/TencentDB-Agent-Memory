@@ -39,6 +39,7 @@ import type { BM25LocalEncoder } from "./bm25-local.js";
 import type { VdbConfig, MongoConfig } from "../instance-config-provider.js";
 import type { ISkillStore } from "../skill/skill-store.interface.js";
 import { metricProducer } from "../report/kafka-metric-producer.js";
+import { resolveLanceAutoOptimize } from "./lancedb/maintenance.js";
 
 const TAG = "[store-pool]";
 
@@ -673,6 +674,7 @@ export class StorePool {
       dimensions: dims,
       storageOptions: lanceConn.storageOptions,
       readConsistencyIntervalMs: lanceConn.readConsistencyIntervalMs,
+      autoOptimize: resolveLanceAutoOptimize(this.memoryCfg.lancedb),
       logger: this.logger as StoreLogger,
     });
     return {
