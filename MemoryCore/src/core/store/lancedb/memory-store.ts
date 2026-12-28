@@ -144,6 +144,8 @@ export class LanceMemoryStore implements IMemoryStore {
   /** Single-process gate serializing optimize() (manual & auto) and reindexAll(). */
   private maintenanceQueue: Promise<void> = Promise.resolve();
   private closing = false;
+  /** A close() arrived while the previous close drain was still pending. */
+  private closeRequested = false;
   private closePromise?: Promise<void>;
   /** Incremented by close(); async init work from an older generation must not publish state. */
   private lifecycleGeneration = 0;
@@ -162,6 +164,7 @@ export class LanceMemoryStore implements IMemoryStore {
       isRemote: this.isRemote,
       logger: this.logger,
       getTable: () => this.metaTable,
+      refreshTable: () => this._refreshTable(this.metaTable, true),
       retry: (label, fn) => this._withCommitRetry(label, fn),
     });
     this.vecReady = this.dimensions > 0;
@@ -275,6 +278,7 @@ export class LanceMemoryStore implements IMemoryStore {
       const generation = this.lifecycleGeneration;
       const attempt = this._init(generation).catch((err) => {
         if (!this._isLifecycleCurrent(generation)) {
+          if (this.initPromise === attempt) this.initPromise = undefined;
           return { needsReindex: false, reason: "lancedb init aborted by close" };
         }
         try {
@@ -415,6 +419,12 @@ export class LanceMemoryStore implements IMemoryStore {
       this._assertLifecycleCurrent(lifecycle);
       hasData = l1Count + l0Count > 0;
     }
+    if (this.isRemote && saved === null && hasData) {
+      throw new Error(
+        `${TAG} remote dataset contains rows but no embedding metadata; refusing to infer a legacy embedding space. ` +
+        `Restore the _memory_meta embedding row or migrate the dataset explicitly.`,
+      );
+    }
     const reasons: string[] = [];
     let needsReindex = false;
 
@@ -463,7 +473,7 @@ export class LanceMemoryStore implements IMemoryStore {
       await this.embeddingMeta.write({
         ...(saved?.provider !== undefined ? { provider: saved.provider } : {}),
         ...(saved?.model !== undefined ? { model: saved.model } : {}),
-        dimensions: existingDims[0] ?? saved?.dimensions ?? this.dimensions,
+        dimensions: saved?.dimensions ?? this.dimensions,
         pendingReindex: true,
         pendingReason: reason ?? "vector column migration pending",
       });
@@ -770,7 +780,14 @@ export class LanceMemoryStore implements IMemoryStore {
   }
 
   close(): void {
-    if (this.closing) return;
+    if (this.closing) {
+      // A queued init() (which waits for the drain) must not reopen the store
+      // after a second close() raced with the first drain.
+      this.closeRequested = true;
+      this.lifecycleGeneration += 1;
+      return;
+    }
+    this.closeRequested = false;
     this.closing = true;
     this.lifecycleGeneration += 1;
     const generation = this.lifecycleGeneration;
@@ -802,10 +819,11 @@ export class LanceMemoryStore implements IMemoryStore {
         if (generation === this.lifecycleGeneration) this.embeddingMeta.reset();
         connToClose?.close();
       } catch { /* already closed */ }
-      if (generation === this.lifecycleGeneration) {
+      if (this.closeRequested || generation === this.lifecycleGeneration) {
         this.autoMaintenance = undefined;
         this.reindexInFlight = false;
         this.closing = false;
+        this.closeRequested = false;
       }
     })();
     this.closePromise = drain;

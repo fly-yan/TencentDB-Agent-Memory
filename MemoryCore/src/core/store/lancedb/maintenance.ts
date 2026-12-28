@@ -185,7 +185,7 @@ export class LanceAutoMaintenance {
     this.startupPending = true;
     this.startupNextAttemptAt = Date.now();
     this.armIntervalTimer();
-    void this.runDueRetries();
+    this.launchRetryDrain();
   }
 
   stop(): void {
@@ -208,7 +208,7 @@ export class LanceAutoMaintenance {
     if (this.startupPending) this.startupNextAttemptAt = Math.min(this.startupNextAttemptAt, now);
     if (this.writePending) this.writeNextAttemptAt = Math.min(this.writeNextAttemptAt, now);
     this.scheduleRetryWakeUp();
-    void this.runDueRetries();
+    this.launchRetryDrain();
   }
 
   /** Called after each committed write; only schedules work in the background. */
@@ -216,7 +216,7 @@ export class LanceAutoMaintenance {
     if (this.stopped || !this.started || this.inFlight) return;
     if (this.writePending) {
       this.scheduleRetryWakeUp();
-      void this.runDueRetries();
+      this.launchRetryDrain();
       return;
     }
     if (this.deps.getWriteGeneration() - this.baselineGen < this.afterWrites) return;
@@ -225,7 +225,7 @@ export class LanceAutoMaintenance {
     this.writeBackoffStep = 0;
     this.writeNextAttemptAt = this.computeInitialWriteAttemptAt();
     this.scheduleRetryWakeUp();
-    void this.runDueRetries();
+    this.launchRetryDrain();
   }
 
   private computeInitialWriteAttemptAt(): number {
@@ -261,7 +261,7 @@ export class LanceAutoMaintenance {
     }
     const nextAt = Math.max(Date.now(), Math.min(...due));
     this.retryTimer.tryAdvanceTo(nextAt, () => {
-      void this.runDueRetries();
+      this.launchRetryDrain();
     });
   }
 
@@ -326,6 +326,14 @@ export class LanceAutoMaintenance {
       this.drainingRetries = false;
       this.scheduleRetryWakeUp();
     }
+  }
+
+  private launchRetryDrain(): void {
+    void this.runDueRetries().catch((err) => {
+      this.deps.logger?.warn?.(
+        `${TAG} background maintenance retry loop failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
   }
 
   private runStartupCatchUpAttempt(): Promise<void> {

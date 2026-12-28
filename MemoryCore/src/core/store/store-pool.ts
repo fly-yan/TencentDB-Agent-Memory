@@ -273,6 +273,7 @@ export class StorePool {
         if (this.closing) {
           try {
             pooledStore.store.close();
+            await pooledStore.store.whenClosed?.();
           } catch {
             // ignore
           }

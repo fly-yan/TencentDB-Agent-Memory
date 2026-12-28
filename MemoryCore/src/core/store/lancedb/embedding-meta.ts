@@ -40,6 +40,8 @@ export interface LanceEmbeddingMetaStoreOptions {
   logger?: StoreLogger;
   /** The `_memory_meta` table, once initialized. */
   getTable: () => Table | undefined;
+  /** Refresh the table handle before reading so stale remote snapshots cannot look empty. */
+  refreshTable?: () => Promise<void>;
   /** Retry transient LanceDB commit conflicts around metadata writes. */
   retry: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
 }
@@ -57,6 +59,7 @@ export class LanceEmbeddingMetaStore {
   private readonly isRemote: boolean;
   private readonly logger?: StoreLogger;
   private readonly getTable: () => Table | undefined;
+  private readonly refreshTable?: () => Promise<void>;
   private readonly retry: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
   private cached: LanceEmbeddingMeta | null = null;
 
@@ -65,6 +68,7 @@ export class LanceEmbeddingMetaStore {
     this.isRemote = opts.isRemote;
     this.logger = opts.logger;
     this.getTable = opts.getTable;
+    this.refreshTable = opts.refreshTable;
     this.retry = opts.retry;
   }
 
@@ -89,6 +93,7 @@ export class LanceEmbeddingMetaStore {
     const table = this.getTable();
     if (table) {
       try {
+        await this.refreshTable?.();
         const rows = await table
           .query()
           .where(`key = '${EMBEDDING_META_KEY}'`)

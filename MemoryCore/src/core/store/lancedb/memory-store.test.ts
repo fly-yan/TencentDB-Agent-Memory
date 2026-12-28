@@ -42,6 +42,9 @@ const l1 = (id: string, updatedAt: string, extra: Record<string, string> = {}) =
   source_message_ids: [], metadata: {}, timestamps: [updatedAt], createdAt: updatedAt, updatedAt,
   sessionKey: "sk", sessionId: id, ...extra,
 });
+const l0 = (id: string, recordedAt: string, timestamp: number, extra: Record<string, string> = {}) => ({
+  id, sessionKey: "sk", sessionId: id, role: "user", messageText: id, recordedAt, timestamp, ...extra,
+});
 
 runMemoryStoreContract({
   backend: "lancedb",
@@ -411,6 +414,36 @@ describe("LanceDB S3 / MinIO URI & metadata helpers", () => {
       metaStore.write({ dimensions: 4, pendingReindex: true, pendingReason: "test" }),
     ).rejects.toThrow("s3 access denied");
     expect(metaStore.hasPending()).toBe(false);
+  });
+
+  it("refreshes the metadata table before reading so a stale remote snapshot is not mistaken for legacy", async () => {
+    const { LanceEmbeddingMetaStore } = await import("./embedding-meta.js");
+    const events: string[] = [];
+    let rows: Array<{ payload: string }> = [];
+    const fakeTable = {
+      query() {
+        events.push("query");
+        return {
+          where() { return this; },
+          limit() { return this; },
+          async toArray() { return rows; },
+        };
+      },
+    };
+    const metaStore = new LanceEmbeddingMetaStore({
+      uri: "s3://bucket/prefix",
+      isRemote: true,
+      getTable: () => fakeTable as unknown as import("@lancedb/lancedb").Table,
+      refreshTable: async () => {
+        events.push("refresh");
+        rows = [{ payload: JSON.stringify({ provider: "openai", model: "m1", dimensions: 3 }) }];
+      },
+      retry: async (_label, fn) => fn(),
+    });
+
+    const meta = await metaStore.read();
+    expect(meta).toEqual({ provider: "openai", model: "m1", dimensions: 3 });
+    expect(events).toEqual(["refresh", "query"]);
   });
 });
 
@@ -1519,6 +1552,76 @@ describe("LanceMemoryStore concurrent safety & pending reindex", () => {
     const internalPool = (pool as unknown as { pool: Map<string, unknown> }).pool;
     expect(internalPool.size).toBe(0);
   });
+
+  it("StorePool.closeAll waits for a store whose initialization races pool shutdown", async () => {
+    const dataDir = freshDir();
+    const cfg = parseConfig({ storeBackend: "lancedb", embedding: { enabled: false } });
+    const pool = new StorePool({ mode: "lancedb", memoryCfg: cfg, dataDir, maxStores: 1, logger });
+    pool.setGraceCloseDelay(0);
+    const internals = pool as unknown as {
+      createLanceStore: (instanceId: string) => Promise<unknown>;
+    };
+    const originalCreate = internals.createLanceStore;
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => { releaseInit = resolve; });
+    let initEntered = false;
+    let releaseClosed!: () => void;
+    const closedGate = new Promise<void>((resolve) => { releaseClosed = resolve; });
+    let closeCalls = 0;
+    let whenClosedCalls = 0;
+    const fakeStore = {
+      init: async () => {
+        initEntered = true;
+        await initGate;
+        return { needsReindex: false };
+      },
+      close: () => {
+        closeCalls += 1;
+      },
+      whenClosed: async () => {
+        whenClosedCalls += 1;
+        await closedGate;
+      },
+      isDegraded: () => false,
+    };
+    internals.createLanceStore = async () => ({ store: fakeStore });
+
+    let getPromise: Promise<unknown> | undefined;
+    let closeAllPromise: Promise<void> | undefined;
+    try {
+      getPromise = pool.getStore("inst-racing-close", null).then(
+        () => new Error("getStore should reject while the pool is closing"),
+        (error: unknown) => error,
+      );
+      const instant = Date.now() + 4000;
+      while (!initEntered && Date.now() < instant) await new Promise((r) => setTimeout(r, 5));
+      expect(initEntered).toBe(true);
+
+      let closeAllDone = false;
+      closeAllPromise = pool.closeAll().then(() => { closeAllDone = true; });
+      releaseInit();
+      const deadline = Date.now() + 1000;
+      while (whenClosedCalls === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(closeCalls).toBe(1);
+      expect(whenClosedCalls).toBe(1);
+      expect(closeAllDone).toBe(false);
+
+      releaseClosed();
+      await closeAllPromise;
+      expect(closeAllDone).toBe(true);
+      const outcome = await getPromise;
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toMatch(/closing/i);
+    } finally {
+      releaseInit();
+      releaseClosed();
+      await getPromise;
+      await closeAllPromise;
+      internals.createLanceStore = originalCreate;
+    }
+  });
 });
 
 describe("LanceMemoryStore automatic maintenance (local & single-node S3)", () => {
@@ -2125,6 +2228,16 @@ describe("LanceMemoryStore lifecycle and metadata safety regressions", () => {
     s1.close();
     await s1.whenClosed();
 
+    // L1 lost its vector column while L0 still has 3-dimensional vectors. The
+    // pre-write marker must keep the saved dimensions, not read L1's width as 0.
+    const seedConn = await lance.connect(dir);
+    try {
+      const table = await seedConn.openTable("l1_records");
+      await table.dropColumns(["vector"]);
+    } finally {
+      seedConn.close();
+    }
+
     const s2 = new LanceMemoryStore({ uri: dir, dimensions: 4 });
     const migration = vi.spyOn(
       s2 as unknown as { _migrateVectorColumns: (...args: unknown[]) => Promise<void> },
@@ -2208,6 +2321,58 @@ describe("LanceMemoryStore lifecycle and metadata safety regressions", () => {
       const meta = await reader.openTable("_memory_meta");
       const rows = await meta.query().where("key = 'embedding'").toArray();
       expect(rows[0]?.payload).toBe("{not-json");
+    } finally {
+      reader.close();
+    }
+  });
+
+  it("refuses remote data without embedding metadata instead of treating it as legacy", async () => {
+    const dir = freshDir();
+    const ts = "2026-01-01T00:00:00.000Z";
+    const seed = new LanceMemoryStore({ uri: dir, dimensions: 3 });
+    await seed.init({ provider: "openai", model: "m1" });
+    expect(await seed.upsertL1(l1("a", ts), new Float32Array([1, 0, 0]))).toBe(true);
+    seed.close();
+    await seed.whenClosed();
+
+    const writer = await lance.connect(dir);
+    try {
+      const meta = await writer.openTable("_memory_meta");
+      await meta.delete("key = 'embedding'");
+    } finally {
+      writer.close();
+    }
+    // The local JSON mirror from the seed still exists; a remote store must not
+    // trust it, and must not interpret a missing metadata row as a legacy space.
+    expect(fs.existsSync(path.join(dir, "embedding_meta.json"))).toBe(true);
+
+    const originalConnect = lance.connect;
+    const connectSpy = vi.spyOn(lance, "connect").mockImplementationOnce(
+      (async () => originalConnect(dir)) as typeof lance.connect,
+    );
+    const remote = new LanceMemoryStore({
+      uri: "s3://test-bucket/legacy-without-meta",
+      dimensions: 4,
+      readConsistencyIntervalMs: 0,
+    });
+    try {
+      const result = await remote.init({ provider: "openai", model: "m1" });
+      expect(remote.isDegraded()).toBe(true);
+      expect(result.needsReindex).toBe(false);
+      expect(result.reason).toContain("refusing to infer a legacy embedding space");
+    } finally {
+      connectSpy.mockRestore();
+      remote.close();
+      await remote.whenClosed();
+    }
+
+    const reader = await lance.connect(dir);
+    try {
+      const table = await reader.openTable("l1_records");
+      const vector = (await table.schema()).fields.find((f) => f.name === "vector");
+      const listSize = (vector?.type as unknown as { listSize?: number } | undefined)?.listSize;
+      expect(listSize).toBe(3);
+      expect(await table.countRows()).toBe(1);
     } finally {
       reader.close();
     }
@@ -2299,6 +2464,30 @@ describe("LanceMemoryStore lifecycle and metadata safety regressions", () => {
     await store.whenClosed();
   });
 
+  it("does not let a queued init reopen the store after close(); init(); close()", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0 });
+    try {
+      store.close();
+      const initPromise = store.init();
+      store.close();
+
+      expect(await initPromise).toEqual({
+        needsReindex: false,
+        reason: "lancedb init aborted by close",
+      });
+      await store.whenClosed();
+      expect((store as unknown as { conn?: lance.Connection }).conn).toBeUndefined();
+      expect(await store.countL0()).toBe(0);
+
+      const reopened = await store.init();
+      expect(reopened.needsReindex).toBe(false);
+      expect(await store.countL0()).toBe(0);
+    } finally {
+      store.close();
+      await store.whenClosed();
+    }
+  });
+
   it("waits for an in-flight startup scan and stops it before follow-up stats work", async () => {
     const { LanceAutoMaintenance } = await import("./maintenance.js");
     let releaseScan!: () => void;
@@ -2342,8 +2531,4 @@ describe("LanceMemoryStore lifecycle and metadata safety regressions", () => {
       scheduler.stop();
     }
   });
-});
-
-const l0 = (id: string, recordedAt: string, timestamp: number, extra: Record<string, string> = {}) => ({
-  id, sessionKey: "sk", sessionId: id, role: "user", messageText: id, recordedAt, timestamp, ...extra,
 });
