@@ -241,3 +241,31 @@ export function readLanceEnvConfig(): LanceEnvConfig {
     readConsistencyIntervalMs,
   };
 }
+
+/** Shared Redis connection defaults for optional LanceDB cluster coordination. */
+export interface LanceRedisEnvConfig {
+  host: string;
+  port: number;
+  password: string;
+  db: number;
+  keyPrefix: string;
+}
+
+/** Read REDIS_* environment defaults for LanceDB cluster coordination. */
+export function readLanceRedisEnvConfig(): LanceRedisEnvConfig {
+  const rawPort = ENV.REDIS_PORT;
+  const parsedPort = rawPort ? Number.parseInt(rawPort, 10) : Number.NaN;
+  const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 6379;
+
+  const rawDb = ENV.REDIS_DB;
+  const parsedDb = rawDb ? Number.parseInt(rawDb, 10) : Number.NaN;
+  const db = Number.isFinite(parsedDb) && parsedDb >= 0 && parsedDb <= 15 ? parsedDb : 0;
+
+  return {
+    host: ENV.REDIS_HOST || "127.0.0.1",
+    port,
+    password: ENV.REDIS_PASSWORD ?? "",
+    db,
+    keyPrefix: ENV.REDIS_KEY_PREFIX || "tdai_memory_v2",
+  };
+}

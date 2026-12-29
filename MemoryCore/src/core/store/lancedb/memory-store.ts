@@ -94,7 +94,12 @@ const FTS_INDEX_MAX_RETRIES = 8;
 export const DEFAULT_REMOTE_READ_CONSISTENCY_INTERVAL_MS = 5_000;
 
 export type { LanceAutoOptimizeOptions, LanceOptimizeOptions, LanceOptimizeResult } from "./maintenance.js";
-import type { LanceClusterCoordinationOptions, LanceRedisCoordinator, RedisLikeClient } from "./redis-coordination.js";
+import type {
+  LanceClusterCoordinationOptions,
+  LanceRedisCoordinator,
+  RedisLikeClient,
+  SharedLanceRedisSubscriber,
+} from "./redis-coordination.js";
 
 export function isRetryableCommitConflict(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -125,6 +130,8 @@ export interface LanceMemoryStoreOptions {
   cluster?: LanceClusterCoordinationOptions;
   /** @internal Inject a shared ioredis-compatible client for tests/embedding hosts. */
   clusterClient?: RedisLikeClient;
+  /** @internal Inject a shared Pub/Sub multiplexer (StorePool) to reuse 1 subscriber across tenants. */
+  clusterSubscriber?: SharedLanceRedisSubscriber;
   logger?: StoreLogger;
 }
 
@@ -167,7 +174,9 @@ export class LanceMemoryStore implements IMemoryStore {
   private lifecycleGeneration = 0;
   private readonly clusterOptions?: LanceClusterCoordinationOptions;
   private readonly clusterClient?: RedisLikeClient;
+  private readonly clusterSubscriber?: SharedLanceRedisSubscriber;
   private clusterCoord?: LanceRedisCoordinator;
+  private clusterChangeSeq = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private refreshInFlight = false;
   private refreshPending = false;
@@ -193,6 +202,7 @@ export class LanceMemoryStore implements IMemoryStore {
     this.autoOptimizeOptions = opts.autoOptimize;
     this.clusterOptions = opts.cluster;
     this.clusterClient = opts.clusterClient;
+    this.clusterSubscriber = opts.clusterSubscriber;
     if (this.clusterOptions?.enabled && !this.isRemote) {
       throw new Error(
         `${TAG} cluster coordination requires a remote shared URI (e.g. s3://bucket/prefix); local directories are single-node only`,
@@ -327,7 +337,7 @@ export class LanceMemoryStore implements IMemoryStore {
         this.profiles = undefined;
         this.metaTable = undefined;
         this.embeddingMeta.reset();
-        this._cleanupClusterRuntime();
+        void this._cleanupClusterRuntime();
         this.ftsAvailable = false;
         this.degraded = true;
         // Clear initPromise so a transient S3/network/cold-start failure does not
@@ -409,20 +419,26 @@ export class LanceMemoryStore implements IMemoryStore {
 
     // Initialize optional cross-node Redis coordination BEFORE auto maintenance
     // starts, so even its very first run goes through the global maintenance lock.
-    this._cleanupClusterRuntime();
+    await this._cleanupClusterRuntime();
+    this._assertLifecycleCurrent(generation);
     if (this.clusterOptions?.enabled) {
       const { LanceRedisCoordinator } = await import("./redis-coordination.js");
+      this._assertLifecycleCurrent(generation);
       const coord = new LanceRedisCoordinator({
         uri: this.uri,
         options: this.clusterOptions,
         logger: this.logger,
         client: this.clusterClient,
+        sharedSubscriber: this.clusterSubscriber,
       });
       coord.onChangeNotice(() => this._scheduleRemoteRefresh());
       try {
         await coord.init();
-        this.clusterCoord = coord;
       } catch (err) {
+        if (!this._isLifecycleCurrent(generation)) {
+          await coord.close().catch(() => undefined);
+          this._assertLifecycleCurrent(generation);
+        }
         if (this.clusterOptions?.failureMode === "fail") {
           await coord.close().catch(() => undefined);
           throw err;
@@ -435,6 +451,12 @@ export class LanceMemoryStore implements IMemoryStore {
           `${TAG} cluster Redis coordination unavailable at init; maintenance stays fail-closed and write locks fall back to DB CAS until Redis reconnects: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      if (!this._isLifecycleCurrent(generation)) {
+        if (this.clusterCoord === coord) this.clusterCoord = undefined;
+        await coord.close().catch(() => undefined);
+        this._assertLifecycleCurrent(generation);
+      }
+      this.clusterCoord = coord;
     }
 
     // Start automatic maintenance only once init fully succeeded.
@@ -971,13 +993,13 @@ export class LanceMemoryStore implements IMemoryStore {
   private async _withClusterLock<T>(
     scope: string,
     fn: () => Promise<T>,
-  ): Promise<{ executed: true; value: T } | { executed: false }> {
+  ): Promise<T> {
     const coord = this.clusterCoord;
     if (!coord || this.clusterOptions?.enabled !== true) {
-      return { executed: true, value: await fn() };
+      return await fn();
     }
     const res = await coord.runExclusive(scope, {}, () => fn());
-    if (res.ran) return { executed: true, value: res.value };
+    if (res.ran) return res.value;
     // Contention timeout NEVER bypasses the lock; only Redis outages may bypass (when configured).
     if (res.reason === "contention") {
       throw new Error(`${TAG} cluster lock ${scope} busy after wait timeout; caller should retry`);
@@ -986,25 +1008,33 @@ export class LanceMemoryStore implements IMemoryStore {
       throw new Error(`${TAG} cluster Redis lock ${scope} unavailable (failureMode=fail)`);
     }
     this.logger?.warn?.(`${TAG} cluster lock ${scope} bypassed on Redis error; relying on DB-level OCC/CAS`);
-    return { executed: true, value: await fn() };
+    return await fn();
+  }
+
+  private _maybeClusterWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.clusterCoord && this.clusterOptions?.lockWrites === true) {
+      return this._withClusterLock("write", fn);
+    }
+    return fn();
   }
 
   // ── Shared helpers ───────────────────────────────────────
 
+  private _publishClusterChange(): void {
+    this.clusterChangeSeq += 1;
+    this.clusterCoord?.publishChange(this.clusterChangeSeq);
+  }
+
   private _noteDataModification(): void {
     this.writeGeneration += 1;
     this.autoMaintenance?.noteWrite();
-    this.clusterCoord?.publishChange(this.writeGeneration);
+    this._publishClusterChange();
   }
 
   private async _upsertRow(table: Table | undefined, idField: string, id: string, row: Row): Promise<boolean> {
     if (!table || this.degraded) return false;
     try {
-      if (this.clusterCoord && this.clusterOptions?.lockWrites) {
-        const res = await this._withClusterLock("write", () => this._upsertRowInner(table, idField, id, row));
-        return res.executed ? res.value : false;
-      }
-      return await this._upsertRowInner(table, idField, id, row);
+      return await this._maybeClusterWriteLock(() => this._upsertRowInner(table, idField, id, row));
     } catch (err) {
       this.logger?.warn?.(`${TAG} upsert lock failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
       return false;
@@ -1043,16 +1073,19 @@ export class LanceMemoryStore implements IMemoryStore {
       session_id: filter.sessionId, task_id: filter.taskId, session_key: filter.sessionKey,
     } : {}) });
     try {
-      // `delete()` resolves even when the predicate matched nothing, so report
-      // whether a row actually disappeared — callers use this for counts/audit.
-      const table = this.l1;
-      await this._refreshTable(table);
-      const before = await table.countRows(w);
-      if (before === 0) return false;
-      await this._withCommitRetry(`deleteL1(${recordId})`, () => table.delete(w));
-      const after = await table.countRows(w);
-      if (after < before) this._noteDataModification();
-      return after < before;
+      return await this._maybeClusterWriteLock(async () => {
+        // `delete()` resolves even when the predicate matched nothing, so report
+        // whether a row actually disappeared — callers use this for counts/audit.
+        const table = this.l1;
+        if (!table) return false;
+        await this._refreshTable(table);
+        const before = await table.countRows(w);
+        if (before === 0) return false;
+        await this._withCommitRetry(`deleteL1(${recordId})`, () => table.delete(w));
+        const after = await table.countRows(w);
+        if (after < before) this._noteDataModification();
+        return after < before;
+      });
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL1 failed for ${recordId}: ${err instanceof Error ? err.message : String(err)}`);
       return false;
@@ -1066,10 +1099,13 @@ export class LanceMemoryStore implements IMemoryStore {
     const isoSql = filter ? isolationWhere(filter) : "";
     const iso = isoSql ? ` AND ${isoSql}` : "";
     try {
-      const table = this.l1;
-      await this._withCommitRetry("deleteL1Batch", () => table.delete(`record_id IN (${ids})${iso}`));
-      this._noteDataModification();
-      return true;
+      return await this._maybeClusterWriteLock(async () => {
+        const table = this.l1;
+        if (!table || this.degraded) return false;
+        await this._withCommitRetry("deleteL1Batch", () => table.delete(`record_id IN (${ids})${iso}`));
+        this._noteDataModification();
+        return true;
+      });
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL1Batch failed: ${err instanceof Error ? err.message : String(err)}`);
       return false;
@@ -1079,24 +1115,27 @@ export class LanceMemoryStore implements IMemoryStore {
   async deleteL1Expired(cutoffIso: string): Promise<number> {
     if (!this.l1) return 0;
     try {
-      // Match SQLite: never treat an empty timestamp as expired, and refuse a
-      // single pass that would remove more than 80% of the table (bad cutoff).
-      const table = this.l1;
-      await this._refreshTable(table);
-      const expiredWhere = `updated_time != '' AND updated_time < ${lit(cutoffIso)}`;
-      const expired = await table.countRows(expiredWhere);
-      if (expired <= 0) return 0;
-      const total = await table.countRows();
-      if (total > 0 && expired / total > 0.8) {
-        this.logger?.warn?.(
-          `${TAG} deleteL1Expired blocked: would delete ${expired}/${total} rows (>80%), cutoff=${cutoffIso}`,
-        );
-        return 0;
-      }
-      await this._withCommitRetry("deleteL1Expired", () => table.delete(expiredWhere));
-      const deleted = Math.max(0, total - (await table.countRows()));
-      if (deleted > 0) this._noteDataModification();
-      return deleted;
+      return await this._maybeClusterWriteLock(async () => {
+        // Match SQLite: never treat an empty timestamp as expired, and refuse a
+        // single pass that would remove more than 80% of the table (bad cutoff).
+        const table = this.l1;
+        if (!table) return 0;
+        await this._refreshTable(table);
+        const expiredWhere = `updated_time != '' AND updated_time < ${lit(cutoffIso)}`;
+        const expired = await table.countRows(expiredWhere);
+        if (expired <= 0) return 0;
+        const total = await table.countRows();
+        if (total > 0 && expired / total > 0.8) {
+          this.logger?.warn?.(
+            `${TAG} deleteL1Expired blocked: would delete ${expired}/${total} rows (>80%), cutoff=${cutoffIso}`,
+          );
+          return 0;
+        }
+        await this._withCommitRetry("deleteL1Expired", () => table.delete(expiredWhere));
+        const deleted = Math.max(0, total - (await table.countRows()));
+        if (deleted > 0) this._noteDataModification();
+        return deleted;
+      });
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL1Expired failed: ${err instanceof Error ? err.message : String(err)}`);
       return 0;
@@ -1206,15 +1245,18 @@ export class LanceMemoryStore implements IMemoryStore {
   async updateL0Embedding(recordId: string, embedding: Float32Array): Promise<boolean> {
     if (!this.l0 || !this.vecReady || this.degraded) return false;
     try {
-      const table = this.l0;
-      const res = await this._withCommitRetry(`updateL0Embedding(${recordId})`, () =>
-        table.update({
-          where: `record_id = ${lit(recordId)}`,
-          values: { vector: Array.from(embedding) },
-        }),
-      );
-      if (res.rowsUpdated > 0) this._noteDataModification();
-      return res.rowsUpdated > 0;
+      return await this._maybeClusterWriteLock(async () => {
+        const table = this.l0;
+        if (!table || !this.vecReady || this.degraded) return false;
+        const res = await this._withCommitRetry(`updateL0Embedding(${recordId})`, () =>
+          table.update({
+            where: `record_id = ${lit(recordId)}`,
+            values: { vector: Array.from(embedding) },
+          }),
+        );
+        if (res.rowsUpdated > 0) this._noteDataModification();
+        return res.rowsUpdated > 0;
+      });
     } catch (err) {
       this.logger?.warn?.(
         `${TAG} updateL0Embedding failed for ${recordId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1226,7 +1268,7 @@ export class LanceMemoryStore implements IMemoryStore {
   async insertL0Batch(records: L0Record[]): Promise<number> {
     if (!this.l0 || this.degraded || records.length === 0) return 0;
 
-    return this._withL0Lock(async () => {
+    return this._maybeClusterWriteLock(() => this._withL0Lock(async () => {
       if (!this.l0 || this.degraded) {
         throw new Error(`${TAG} insertL0Batch failed: store is closed or degraded`);
       }
@@ -1261,7 +1303,7 @@ export class LanceMemoryStore implements IMemoryStore {
         );
         throw err;
       }
-    });
+    }));
   }
 
   async deleteL0(recordId: string, filter?: IsolationFilter): Promise<boolean> {
@@ -1271,14 +1313,17 @@ export class LanceMemoryStore implements IMemoryStore {
       session_id: filter.sessionId, task_id: filter.taskId, session_key: filter.sessionKey,
     } : {}) });
     try {
-      const table = this.l0;
-      await this._refreshTable(table);
-      const before = await table.countRows(w);
-      if (before === 0) return false;
-      await this._withCommitRetry(`deleteL0(${recordId})`, () => table.delete(w));
-      const after = await table.countRows(w);
-      if (after < before) this._noteDataModification();
-      return after < before;
+      return await this._maybeClusterWriteLock(async () => {
+        const table = this.l0;
+        if (!table) return false;
+        await this._refreshTable(table);
+        const before = await table.countRows(w);
+        if (before === 0) return false;
+        await this._withCommitRetry(`deleteL0(${recordId})`, () => table.delete(w));
+        const after = await table.countRows(w);
+        if (after < before) this._noteDataModification();
+        return after < before;
+      });
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL0 failed for ${recordId}: ${err instanceof Error ? err.message : String(err)}`);
       return false;
@@ -1288,24 +1333,27 @@ export class LanceMemoryStore implements IMemoryStore {
   async deleteL0Expired(cutoffIso: string): Promise<number> {
     if (!this.l0) return 0;
     try {
-      // Match SQLite: never treat an empty timestamp as expired, and refuse a
-      // single pass that would remove more than 80% of the table (bad cutoff).
-      const table = this.l0;
-      await this._refreshTable(table);
-      const expiredWhere = `recorded_at != '' AND recorded_at < ${lit(cutoffIso)}`;
-      const expired = await table.countRows(expiredWhere);
-      if (expired <= 0) return 0;
-      const total = await table.countRows();
-      if (total > 0 && expired / total > 0.8) {
-        this.logger?.warn?.(
-          `${TAG} deleteL0Expired blocked: would delete ${expired}/${total} rows (>80%), cutoff=${cutoffIso}`,
-        );
-        return 0;
-      }
-      await this._withCommitRetry("deleteL0Expired", () => table.delete(expiredWhere));
-      const deleted = Math.max(0, total - (await table.countRows()));
-      if (deleted > 0) this._noteDataModification();
-      return deleted;
+      return await this._maybeClusterWriteLock(async () => {
+        // Match SQLite: never treat an empty timestamp as expired, and refuse a
+        // single pass that would remove more than 80% of the table (bad cutoff).
+        const table = this.l0;
+        if (!table) return 0;
+        await this._refreshTable(table);
+        const expiredWhere = `recorded_at != '' AND recorded_at < ${lit(cutoffIso)}`;
+        const expired = await table.countRows(expiredWhere);
+        if (expired <= 0) return 0;
+        const total = await table.countRows();
+        if (total > 0 && expired / total > 0.8) {
+          this.logger?.warn?.(
+            `${TAG} deleteL0Expired blocked: would delete ${expired}/${total} rows (>80%), cutoff=${cutoffIso}`,
+          );
+          return 0;
+        }
+        await this._withCommitRetry("deleteL0Expired", () => table.delete(expiredWhere));
+        const deleted = Math.max(0, total - (await table.countRows()));
+        if (deleted > 0) this._noteDataModification();
+        return deleted;
+      });
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL0Expired failed: ${err instanceof Error ? err.message : String(err)}`);
       return 0;
@@ -1473,8 +1521,7 @@ export class LanceMemoryStore implements IMemoryStore {
     if (!this.profiles || records.length === 0) return;
     if (this.clusterCoord && this.clusterOptions?.lockProfiles !== false) {
       // Cross-node lock closes the first-insert race that CAS alone cannot cover.
-      const res = await this._withClusterLock("profiles", () => this._syncProfilesInner(records));
-      if (!res.executed) throw new Error(`${TAG} syncProfiles skipped unexpectedly`);
+      await this._withClusterLock("profiles", () => this._syncProfilesInner(records));
       return;
     }
     await this._syncProfilesInner(records);
@@ -1561,6 +1608,7 @@ export class LanceMemoryStore implements IMemoryStore {
               .execute(unlockedRows),
           );
         }
+        this._publishClusterChange();
       } catch (err) {
         this.logger?.warn?.(`${TAG} syncProfiles failed: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
@@ -1570,6 +1618,18 @@ export class LanceMemoryStore implements IMemoryStore {
 
   async deleteProfiles(recordIds: string[]): Promise<void> {
     if (!this.profiles || recordIds.length === 0) return;
+    try {
+      if (this.clusterCoord && this.clusterOptions?.lockProfiles !== false) {
+        await this._withClusterLock("profiles", () => this._deleteProfilesInner(recordIds));
+        return;
+      }
+      await this._deleteProfilesInner(recordIds);
+    } catch (err) {
+      this.logger?.warn?.(`${TAG} deleteProfiles failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async _deleteProfilesInner(recordIds: string[]): Promise<void> {
     await this._withProfileLock(async () => {
       if (!this.profiles) return;
       const table = this.profiles;
@@ -1577,6 +1637,7 @@ export class LanceMemoryStore implements IMemoryStore {
         await this._withCommitRetry("deleteProfiles", () =>
           table.delete(`id IN (${recordIds.map((id) => lit(id)).join(", ")})`),
         );
+        this._publishClusterChange();
       } catch (err) {
         this.logger?.warn?.(`${TAG} deleteProfiles failed: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -1600,15 +1661,24 @@ export class LanceMemoryStore implements IMemoryStore {
   private async _optimizeWithClusterLock(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
     if (this.closing || !this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
     if (this.clusterCoord && this.clusterOptions?.enabled === true) {
-      const res = await this.clusterCoord.runExclusive("maint", { waitMs: 0 }, () => this._optimizeUnlocked(options));
-      if (!res.ran) return { optimizedTables: [], failedTables: [], skipped: true };
+      const res = await this.clusterCoord.runExclusive("maint", { waitMs: 0 }, (signal) =>
+        this._optimizeUnlocked(options, signal),
+      );
+      if (!res.ran) {
+        return { optimizedTables: [], failedTables: [], skipped: true, skippedReason: res.reason };
+      }
       return res.value;
     }
     return this._optimizeUnlocked(options);
   }
 
-  private async _optimizeUnlocked(options?: LanceOptimizeOptions): Promise<LanceOptimizeResult> {
-    if (this.closing || !this.conn || this.degraded) return { optimizedTables: [], failedTables: [] };
+  private async _optimizeUnlocked(
+    options?: LanceOptimizeOptions,
+    signal?: AbortSignal,
+  ): Promise<LanceOptimizeResult> {
+    if (this.closing || !this.conn || this.degraded || signal?.aborted) {
+      return { optimizedTables: [], failedTables: [] };
+    }
     const all: Array<[LanceOptimizeTable, string, Table | undefined]> = [
       ["L1", L1_TABLE, this.l1],
       ["L0", L0_TABLE, this.l0],
@@ -1624,7 +1694,7 @@ export class LanceMemoryStore implements IMemoryStore {
       options,
       (label, fn) => this._withCommitRetry(label, fn),
       this.logger,
-      () => !this.closing && !this.degraded,
+      () => !this.closing && !this.degraded && !signal?.aborted,
     );
   }
 
@@ -1639,18 +1709,39 @@ export class LanceMemoryStore implements IMemoryStore {
     this.reindexInFlight = true;
     try {
       // Serialize with auto/manual optimize under the single maintenance gate.
-      return await this._withMaintenanceGate(() => this._reindexAllInner(embedFn, onProgress));
+      return await this._withMaintenanceGate(() => this._reindexWithClusterLock(embedFn, onProgress));
     } finally {
       this.reindexInFlight = false;
       this.autoMaintenance?.notifyReindexSettled();
     }
   }
 
-  private async _reindexAllInner(
+  private async _reindexWithClusterLock(
     embedFn: (text: string) => Promise<Float32Array>,
     onProgress?: (done: number, total: number, layer: "L1" | "L0") => void,
   ): Promise<{ l1Count: number; l0Count: number }> {
     if (this.closing || !this.conn || this.degraded) return { l1Count: 0, l0Count: 0 };
+    if (this.clusterCoord && this.clusterOptions?.enabled === true) {
+      const res = await this.clusterCoord.runExclusive("maint", { waitMs: 0 }, (signal) =>
+        this._reindexAllInner(embedFn, onProgress, signal),
+      );
+      if (!res.ran) {
+        this.logger?.info?.(
+          `${TAG} reindexAll skipped on cluster maint lock (reason=${res.reason}); pendingReindex preserved`,
+        );
+        return { l1Count: 0, l0Count: 0 };
+      }
+      return res.value;
+    }
+    return this._reindexAllInner(embedFn, onProgress);
+  }
+
+  private async _reindexAllInner(
+    embedFn: (text: string) => Promise<Float32Array>,
+    onProgress?: (done: number, total: number, layer: "L1" | "L0") => void,
+    signal?: AbortSignal,
+  ): Promise<{ l1Count: number; l0Count: number }> {
+    if (this.closing || !this.conn || this.degraded || signal?.aborted) return { l1Count: 0, l0Count: 0 };
     try {
       const generationBefore = this.writeGeneration;
       const result = await reindexTables(
@@ -1660,11 +1751,11 @@ export class LanceMemoryStore implements IMemoryStore {
         ],
         embedFn,
         onProgress,
-        () => !this.closing && Boolean(this.conn) && !this.degraded,
+        () => !this.closing && Boolean(this.conn) && !this.degraded && !signal?.aborted,
         <T>(label: string, fn: () => Promise<T>) => this._withCommitRetry(label, fn),
         (table) => this._refreshTable(table),
       );
-      if (!result.interrupted && !this.closing && this.conn && !this.degraded) {
+      if (!result.interrupted && !signal?.aborted && !this.closing && this.conn && !this.degraded) {
         if (this.writeGeneration !== generationBefore) {
           // A write landed after the snapshot, or rewrote a row after its vector
           // update. Even when every snapshot row updated, the pass may have
@@ -1726,13 +1817,16 @@ export class LanceMemoryStore implements IMemoryStore {
     if (iso) parts.push(iso);
     const w = parts.join(" AND ");
     try {
-      const table = this.l0;
-      await this._refreshTable(table);
-      const before = await table.countRows(w);
-      await this._withCommitRetry(`deleteL0BySession(${sid})`, () => table.delete(w));
-      const deleted = Math.max(0, before - (await table.countRows(w)));
-      if (deleted > 0) this._noteDataModification();
-      return deleted;
+      return await this._maybeClusterWriteLock(async () => {
+        const table = this.l0;
+        if (!table) return 0;
+        await this._refreshTable(table);
+        const before = await table.countRows(w);
+        await this._withCommitRetry(`deleteL0BySession(${sid})`, () => table.delete(w));
+        const deleted = Math.max(0, before - (await table.countRows(w)));
+        if (deleted > 0) this._noteDataModification();
+        return deleted;
+      });
     } catch (err) {
       this.logger?.warn?.(`${TAG} deleteL0BySession failed for ${sid}: ${err instanceof Error ? err.message : String(err)}`);
       return 0;
@@ -1749,29 +1843,32 @@ export class LanceMemoryStore implements IMemoryStore {
     const w = `team_id = ${lit(teamId)} AND agent_id = ${lit(agentId)}${userId ? ` AND user_id = ${lit(userId)}` : ""}`;
     let l0Deleted = 0, l1Deleted = 0, profilesDeleted = 0;
     try {
-      if (this.l0) {
-        const table = this.l0;
-        await this._refreshTable(table);
-        const before = await table.countRows(w);
-        await this._withCommitRetry("clearMemoryContent(l0)", () => table.delete(w));
-        l0Deleted = Math.max(0, before - (await table.countRows(w)));
-        if (l0Deleted > 0) this._noteDataModification();
-      }
-      if (this.l1) {
-        const table = this.l1;
-        await this._refreshTable(table);
-        const before = await table.countRows(w);
-        await this._withCommitRetry("clearMemoryContent(l1)", () => table.delete(w));
-        l1Deleted = Math.max(0, before - (await table.countRows(w)));
-        if (l1Deleted > 0) this._noteDataModification();
-      }
-      if (this.profiles) {
-        const table = this.profiles;
-        await this._refreshTable(table);
-        const before = await table.countRows(w);
-        await this._withCommitRetry("clearMemoryContent(profiles)", () => table.delete(w));
-        profilesDeleted = Math.max(0, before - (await table.countRows(w)));
-      }
+      await this._maybeClusterWriteLock(async () => {
+        if (this.l0) {
+          const table = this.l0;
+          await this._refreshTable(table);
+          const before = await table.countRows(w);
+          await this._withCommitRetry("clearMemoryContent(l0)", () => table.delete(w));
+          l0Deleted = Math.max(0, before - (await table.countRows(w)));
+          if (l0Deleted > 0) this._noteDataModification();
+        }
+        if (this.l1) {
+          const table = this.l1;
+          await this._refreshTable(table);
+          const before = await table.countRows(w);
+          await this._withCommitRetry("clearMemoryContent(l1)", () => table.delete(w));
+          l1Deleted = Math.max(0, before - (await table.countRows(w)));
+          if (l1Deleted > 0) this._noteDataModification();
+        }
+        if (this.profiles) {
+          const table = this.profiles;
+          await this._refreshTable(table);
+          const before = await table.countRows(w);
+          await this._withCommitRetry("clearMemoryContent(profiles)", () => table.delete(w));
+          profilesDeleted = Math.max(0, before - (await table.countRows(w)));
+          if (profilesDeleted > 0) this._publishClusterChange();
+        }
+      });
     } catch (err) {
       this.logger?.warn?.(`${TAG} clearMemoryContent failed: ${err instanceof Error ? err.message : String(err)}`);
     }

@@ -40,7 +40,13 @@ import type { VdbConfig, MongoConfig } from "../instance-config-provider.js";
 import type { ISkillStore } from "../skill/skill-store.interface.js";
 import { metricProducer } from "../report/kafka-metric-producer.js";
 import { resolveLanceAutoOptimize } from "./lancedb/maintenance.js";
-import { resolveLanceClusterOptions } from "./lancedb/redis-coordination.js";
+import {
+  createLanceRedisClient,
+  resolveLanceClusterOptions,
+  SharedLanceRedisSubscriber,
+  type LanceClusterCoordinationOptions,
+  type RedisLikeClient,
+} from "./lancedb/redis-coordination.js";
 
 const TAG = "[store-pool]";
 
@@ -134,6 +140,11 @@ export class StorePool {
   private reindexingInstances = new Set<string>();
   /** In-flight LanceDB store creations + init() keyed by instanceId to coalesce concurrent cold misses. */
   private lanceInflight = new Map<string, Promise<PooledStore>>();
+  /** Shared Redis command + Pub/Sub transport for cluster-enabled LanceDB stores (2 conns per pool). */
+  private lanceClusterClient?: RedisLikeClient;
+  private ownsLanceClusterClient = false;
+  private lanceClusterClientInit?: Promise<RedisLikeClient>;
+  private lanceClusterSubscriber?: SharedLanceRedisSubscriber;
   /** Set while closeAll() is draining inflight creations and pooled entries. */
   private closing = false;
   /** Grace period 默认 30s, 远大于同步路径墙钟 (recall ~49ms / capture ~54ms),
@@ -473,6 +484,34 @@ export class StorePool {
       // 等所有 pending close 完成 (含本次 + 之前 evict 留下的)
       await Promise.allSettled([...this.pendingCloses]);
 
+      // 关闭共享 LanceDB 集群 Redis 连接 (所有 store 已关闭后再断连)
+      if (this.lanceClusterSubscriber) {
+        try {
+          await this.lanceClusterSubscriber.close();
+          this.logger.debug?.(`${TAG} Closed shared LanceDB Redis subscriber`);
+        } catch (e) {
+          this.logger.warn(`${TAG} Error closing shared LanceDB Redis subscriber: ${e}`);
+        }
+        this.lanceClusterSubscriber = undefined;
+      }
+      if (this.lanceClusterClientInit) {
+        await this.lanceClusterClientInit.catch(() => undefined);
+        this.lanceClusterClientInit = undefined;
+      }
+      if (this.ownsLanceClusterClient && this.lanceClusterClient) {
+        const client = this.lanceClusterClient;
+        this.lanceClusterClient = undefined;
+        this.ownsLanceClusterClient = false;
+        try {
+          if (typeof client.quit === "function") await client.quit();
+          else client.disconnect?.();
+          this.logger.debug?.(`${TAG} Closed shared LanceDB Redis command client`);
+        } catch (e) {
+          client.disconnect?.();
+          this.logger.warn(`${TAG} Error closing shared LanceDB Redis command client: ${e}`);
+        }
+      }
+
       // 关闭共享 MongoClient 连接池 (所有 store 已释放引用后再断连)
       if (this.mongoPool) {
         try {
@@ -648,7 +687,40 @@ export class StorePool {
   private computeLanceFingerprint(instanceId: string): string {
     const conn = resolveLanceConnectionConfig(this.memoryCfg.lancedb);
     const safeUri = sanitizeLanceUri(this.getLancePath(instanceId));
-    return `lancedb:${safeUri}|${conn.safeEndpoint ?? ""}|${conn.safeRegion ?? ""}|${conn.readConsistencyIntervalMs ?? ""}`;
+    const clusterEnabled = this.memoryCfg.lancedb?.cluster?.enabled === true ? "1" : "0";
+    return `lancedb:${safeUri}|${conn.safeEndpoint ?? ""}|${conn.safeRegion ?? ""}|${conn.readConsistencyIntervalMs ?? ""}|c=${clusterEnabled}`;
+  }
+
+  private async getSharedLanceClusterTransport(
+    clusterOpts: LanceClusterCoordinationOptions,
+  ): Promise<{ client: RedisLikeClient; subscriber?: SharedLanceRedisSubscriber }> {
+    let client = this.lanceClusterClient;
+    if (!client) {
+      if (!this.lanceClusterClientInit) {
+        this.lanceClusterClientInit = createLanceRedisClient(clusterOpts).then((created) => {
+          created.on("error", (err: unknown) => {
+            this.logger.warn(
+              `${TAG} Shared LanceDB Redis client error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+          this.lanceClusterClient = created;
+          this.ownsLanceClusterClient = true;
+          return created;
+        }).catch((err) => {
+          this.lanceClusterClientInit = undefined;
+          throw err;
+        });
+      }
+      client = await this.lanceClusterClientInit;
+    }
+    let subscriber: SharedLanceRedisSubscriber | undefined;
+    if (clusterOpts.pubsub !== false) {
+      if (!this.lanceClusterSubscriber) {
+        this.lanceClusterSubscriber = new SharedLanceRedisSubscriber(client, this.logger as StoreLogger);
+      }
+      subscriber = this.lanceClusterSubscriber;
+    }
+    return { client, subscriber };
   }
 
   private async createLanceStore(instanceId: string): Promise<PooledStore> {
@@ -673,13 +745,30 @@ export class StorePool {
       const dbDir = path.dirname(dbUri);
       if (!existsSync(dbDir)) mkdirSync(dbDir, { recursive: true });
     }
+    const clusterOpts = resolveLanceClusterOptions(this.memoryCfg.lancedb?.cluster);
+    let clusterClient: RedisLikeClient | undefined;
+    let clusterSubscriber: SharedLanceRedisSubscriber | undefined;
+    if (clusterOpts?.enabled && isRemoteLanceUri(dbUri)) {
+      try {
+        const transport = await this.getSharedLanceClusterTransport(clusterOpts);
+        clusterClient = transport.client;
+        clusterSubscriber = transport.subscriber;
+      } catch (err) {
+        if (clusterOpts.failureMode === "fail") throw err;
+        this.logger.warn(
+          `${TAG} Shared LanceDB Redis transport unavailable (${instanceId}); falling back to per-store init: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     const store = new LanceMemoryStore({
       uri: dbUri,
       dimensions: dims,
       storageOptions: lanceConn.storageOptions,
       readConsistencyIntervalMs: lanceConn.readConsistencyIntervalMs,
       autoOptimize: resolveLanceAutoOptimize(this.memoryCfg.lancedb),
-      cluster: resolveLanceClusterOptions(this.memoryCfg.lancedb?.cluster),
+      cluster: clusterOpts,
+      clusterClient,
+      clusterSubscriber,
       logger: this.logger as StoreLogger,
     });
     return {

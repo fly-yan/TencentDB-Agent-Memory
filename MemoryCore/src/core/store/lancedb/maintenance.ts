@@ -34,8 +34,10 @@ export interface LanceOptimizeOptions {
 export interface LanceOptimizeResult {
   optimizedTables: string[];
   failedTables: string[];
-  /** True when skipped (e.g. another cluster node holds the global maintenance lock). */
+  /** True when skipped (e.g. another cluster node holds the global maintenance lock or Redis is unreachable). */
   skipped?: boolean;
+  /** Why maintenance was skipped: "contention" (another node holds lock) vs "redis-error" (Redis unavailable). */
+  skippedReason?: "contention" | "redis-error";
 }
 
 export interface LanceAutoOptimizeOptions {
@@ -420,6 +422,15 @@ export class LanceAutoMaintenance {
       try {
         const res = await this.deps.runOptimize(options);
         if (this.stopped) return false;
+        if (res.skipped && res.skippedReason === "redis-error") {
+          // Redis outage prevented acquiring the global maintenance lock: no node
+          // ran maintenance, so keep the work pending for backoff retry once Redis recovers.
+          this.baselineGen = prevBaseline;
+          this.deps.logger?.warn?.(
+            `${TAG} background maintenance deferred (reason=${reason}, redis unavailable); will retry`,
+          );
+          return false;
+        }
         if (res.skipped || res.failedTables.length === 0) {
           this.lastCompletedGen = startGen;
           if (!res.skipped) {

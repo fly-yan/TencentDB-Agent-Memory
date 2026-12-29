@@ -15,6 +15,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { LanceClusterConfig } from "../../../config.js";
+import { readLanceRedisEnvConfig } from "../../../utils/env-config.js";
 import type { StoreLogger } from "../types.js";
 
 const TAG = "[lancedb-cluster]";
@@ -29,11 +30,11 @@ export interface LanceClusterCoordinationOptions {
   redisPort?: number;
   redisPassword?: string;
   redisDb?: number;
-  /** Key/channel prefix; default `${process.env.REDIS_KEY_PREFIX ?? "tdai_memory_v2"}:lancedb`. */
+  /** Key/channel prefix; default `${REDIS_KEY_PREFIX ?? "tdai_memory_v2"}:lancedb`. */
   keyPrefix?: string;
-  /** Cross-node lock around syncProfiles (also prevents duplicate first-time profile rows). Default true. */
+  /** Cross-node lock around syncProfiles / deleteProfiles (also prevents duplicate first-time profile rows). Default true. */
   lockProfiles?: boolean;
-  /** Cross-node lock around L1/L0 upserts (default false — Lance OCC + commit retry covers them). */
+  /** Cross-node lock around L1/L0 write operations (default false — Lance OCC + commit retry covers them). */
   lockWrites?: boolean;
   /** Lock duration ms (auto-extended by redlock while routine runs). Default 30_000. */
   lockTtlMs?: number;
@@ -82,10 +83,12 @@ export interface RedisLikeClient {
   publish(channel: string, message: string): Promise<number>;
   duplicate(opts?: { enableOfflineQueue?: boolean }): RedisLikeClient;
   on(event: string, listener: (...args: Array<unknown>) => void): unknown;
+  removeListener?(event: string, listener: (...args: Array<unknown>) => void): unknown;
   subscribe(channel: string): Promise<unknown>;
   unsubscribe(channel?: string): Promise<unknown>;
   quit?(): Promise<unknown>;
   disconnect?(): void;
+  options?: { db?: number };
 }
 
 /** Structural Redlock surface used (real class from @sesamecare-oss/redlock). */
@@ -110,14 +113,174 @@ export interface LanceRedisCoordinatorOptions {
   uri: string;
   options: LanceClusterCoordinationOptions;
   logger?: StoreLogger;
-  /** Inject shared ioredis-compatible client (tests / embedding host); not quit() by default. */
+  /** Inject shared ioredis-compatible client (tests / StorePool); not quit() by coordinator. */
   client?: RedisLikeClient;
+  /** Inject shared Pub/Sub multiplexer (StorePool); avoids 1 subscriber connection per tenant. */
+  sharedSubscriber?: SharedLanceRedisSubscriber;
   /** Inject custom Redlock instance (tests). */
   redlock?: RedlockLike;
 }
 
 interface ParsedExecutionError {
   attempts?: Array<Promise<{ votesAgainst: Map<unknown, unknown> }>>;
+}
+
+/** Normalize a dataset URI before hashing so all nodes derive the exact same Redis keys/channels. */
+export function normalizeClusterDatasetUri(uri: string): string {
+  return uri
+    .trim()
+    .replace(/^([a-z][a-z0-9+.-]*):\/\/(?:[^/?#]+@)?/i, (_m, scheme: string) => `${scheme.toLowerCase()}://`)
+    .replace(/\/+$/, "");
+}
+
+function parseRedisUrlDb(redisUrl: string | undefined): number | undefined {
+  if (!redisUrl) return undefined;
+  try {
+    const parsed = new URL(redisUrl);
+    const match = /^\/(\d+)(?:\/|$)/.exec(parsed.pathname);
+    if (!match) return undefined;
+    const db = Number.parseInt(match[1]!, 10);
+    return Number.isInteger(db) && db >= 0 && db <= 15 ? db : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveEffectiveRedisDb(
+  options: LanceClusterCoordinationOptions,
+  client?: RedisLikeClient,
+): number {
+  if (
+    typeof options.redisDb === "number" &&
+    Number.isInteger(options.redisDb) &&
+    options.redisDb >= 0 &&
+    options.redisDb <= 15
+  ) {
+    return options.redisDb;
+  }
+  const urlDb = parseRedisUrlDb(options.redisUrl);
+  if (urlDb !== undefined) return urlDb;
+  const clientDb = client?.options?.db;
+  if (typeof clientDb === "number" && Number.isInteger(clientDb) && clientDb >= 0 && clientDb <= 15) {
+    return clientDb;
+  }
+  return readLanceRedisEnvConfig().db;
+}
+
+/** Create an ioredis command client from cluster options + REDIS_* env defaults (fail-fast offline queue). */
+export async function createLanceRedisClient(
+  options: LanceClusterCoordinationOptions,
+): Promise<RedisLikeClient> {
+  const ioredisMod = await import("ioredis");
+  const RedisCtor = (ioredisMod.default ?? ioredisMod) as unknown as new (...args: unknown[]) => RedisLikeClient;
+  const env = readLanceRedisEnvConfig();
+  const common = { maxRetriesPerRequest: 2, enableOfflineQueue: false };
+  if (options.redisUrl) {
+    return new RedisCtor(options.redisUrl, common);
+  }
+  const password = options.redisPassword ?? (env.password || undefined);
+  return new RedisCtor({
+    ...common,
+    host: options.redisHost ?? env.host,
+    port: options.redisPort ?? env.port,
+    ...(password ? { password } : {}),
+    db: options.redisDb ?? env.db,
+  });
+}
+
+/**
+ * Shared Pub/Sub multiplexer over ONE `duplicate({ enableOfflineQueue: true })`
+ * connection so a multi-tenant `StorePool` uses 1 subscriber connection total
+ * instead of 1 per cached tenant store.
+ */
+export class SharedLanceRedisSubscriber {
+  private subClient?: RedisLikeClient;
+  private readonly channels = new Map<string, Set<(raw: string) => void>>();
+  private closed = false;
+
+  constructor(
+    private readonly baseClient: RedisLikeClient,
+    private readonly logger?: StoreLogger,
+  ) {}
+
+  private onClientError = (err: unknown): void => {
+    this.logger?.warn?.(`${TAG} Shared Redis subscriber error: ${err instanceof Error ? err.message : String(err)}`);
+  };
+
+  private onMessage = (...args: Array<unknown>): void => {
+    const channel = String(args[0] ?? "");
+    const raw = String(args[1] ?? "");
+    const listeners = this.channels.get(channel);
+    if (!listeners) return;
+    for (const cb of [...listeners]) {
+      try { cb(raw); } catch { /* ignore listener error */ }
+    }
+  };
+
+  private ensureClient(): RedisLikeClient {
+    if (!this.subClient) {
+      const sub = this.baseClient.duplicate({ enableOfflineQueue: true });
+      sub.on("error", this.onClientError);
+      sub.on("message", this.onMessage);
+      this.subClient = sub;
+    }
+    return this.subClient;
+  }
+
+  async addListener(channel: string, listener: (raw: string) => void): Promise<() => Promise<void>> {
+    if (this.closed) {
+      return async () => undefined;
+    }
+    let set = this.channels.get(channel);
+    const isFirst = !set;
+    if (!set) {
+      set = new Set();
+      this.channels.set(channel, set);
+    }
+    set.add(listener);
+    if (isFirst) {
+      try {
+        await this.ensureClient().subscribe(channel);
+      } catch (err) {
+        set.delete(listener);
+        if (set.size === 0) this.channels.delete(channel);
+        throw err;
+      }
+    }
+    let removed = false;
+    return async () => {
+      if (removed) return;
+      removed = true;
+      const current = this.channels.get(channel);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        this.channels.delete(channel);
+        if (this.subClient && !this.closed) {
+          try { await this.subClient.unsubscribe(channel); } catch { /* ignore */ }
+        }
+      }
+    };
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const channelsToLeave = [...this.channels.keys()];
+    this.channels.clear();
+    const sub = this.subClient;
+    this.subClient = undefined;
+    if (!sub) return;
+    for (const ch of channelsToLeave) {
+      try { await sub.unsubscribe(ch); } catch { /* ignore */ }
+    }
+    try {
+      if (typeof sub.quit === "function") await sub.quit();
+      else sub.disconnect?.();
+    } catch {
+      sub.disconnect?.();
+    }
+  }
 }
 
 /**
@@ -130,17 +293,20 @@ export class LanceRedisCoordinator {
   private readonly options: LanceClusterCoordinationOptions;
   private readonly logger?: StoreLogger;
   private readonly injectedClient?: RedisLikeClient;
+  private readonly sharedSubscriber?: SharedLanceRedisSubscriber;
   private readonly injectedRedlock?: RedlockLike;
 
   private client?: RedisLikeClient;
   private ownsClient = false;
   private subClient?: RedisLikeClient;
+  private sharedUnsubscribe?: () => Promise<void>;
+  private subStarting = false;
   private redlock?: RedlockLike;
   private redlockClasses?: { ExecutionError: new (...args: never[]) => Error; ResourceLockedError: new (...args: never[]) => Error };
 
   private publishTimer?: ReturnType<typeof setTimeout>;
   private lastPublishedAt = 0;
-  private lastPublishedGen = 0;
+  private pendingPublishGen = 0;
   private closed = false;
 
   constructor(opts: LanceRedisCoordinatorOptions) {
@@ -148,12 +314,15 @@ export class LanceRedisCoordinator {
     this.options = opts.options;
     this.logger = opts.logger;
     this.injectedClient = opts.client;
+    this.sharedSubscriber = opts.sharedSubscriber;
     this.injectedRedlock = opts.redlock;
-    this.datasetHash = createHash("sha256").update(this.uri).digest("hex").slice(0, 16);
+    const normalized = normalizeClusterDatasetUri(this.uri);
+    this.datasetHash = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
   }
 
   private basePrefix(): string {
-    const prefix = this.options.keyPrefix ?? `${process.env.REDIS_KEY_PREFIX ?? "tdai_memory_v2"}:lancedb`;
+    const envPrefix = readLanceRedisEnvConfig().keyPrefix;
+    const prefix = this.options.keyPrefix ?? `${envPrefix}:lancedb`;
     return `${prefix.replace(/:+$/, "")}:${this.datasetHash}`;
   }
 
@@ -166,6 +335,13 @@ export class LanceRedisCoordinator {
     this.logger?.warn?.(`${TAG} Redis client error: ${err instanceof Error ? err.message : String(err)}`);
   };
 
+  private onClientReady = (): void => {
+    if (this.closed || this.options.pubsub === false) return;
+    if (!this.subClient && !this.sharedUnsubscribe && !this.subStarting) {
+      void this.ensureSubscribed();
+    }
+  };
+
   async init(): Promise<void> {
     const classes = await import("@sesamecare-oss/redlock");
     this.redlockClasses = {
@@ -176,50 +352,52 @@ export class LanceRedisCoordinator {
     if (this.injectedClient) {
       this.client = this.injectedClient;
     } else {
-      const ioredisMod = await import("ioredis");
-      const RedisCtor = (ioredisMod.default ?? ioredisMod) as unknown as new (...args: unknown[]) => RedisLikeClient;
-      const common = { maxRetriesPerRequest: 2, enableOfflineQueue: false };
-      const client = this.options.redisUrl
-        ? new RedisCtor(this.options.redisUrl, common)
-        : new RedisCtor({
-            ...common,
-            host: this.options.redisHost ?? process.env.REDIS_HOST ?? "127.0.0.1",
-            port: this.options.redisPort ?? Number(process.env.REDIS_PORT ?? 6379),
-            password: this.options.redisPassword ?? process.env.REDIS_PASSWORD,
-            db: this.options.redisDb ?? Number(process.env.REDIS_DB ?? 0),
-          });
-      this.client = client;
+      this.client = await createLanceRedisClient(this.options);
       this.ownsClient = true;
     }
     this.client.on("error", this.onClientError);
+    if (this.options.pubsub !== false) {
+      this.client.on("ready", this.onClientReady);
+    }
 
     if (this.injectedRedlock) {
       this.redlock = this.injectedRedlock;
     } else {
       const { Redlock } = classes;
+      const db = resolveEffectiveRedisDb(this.options, this.client);
       this.redlock = new Redlock([this.client as never], {
         retryCount: 0,
         driftFactor: 0.01,
+        db,
       }) as unknown as RedlockLike;
     }
 
-    // Wait for the owned command client to become ready so the very first lock
-    // call does not race the initial connection and get misclassified as redis-error.
-    if (this.ownsClient) {
-      await this.waitForReady(3000);
-    }
+    // Wait for the command client to become ready (no-op for already-ready or
+    // test double clients without a string `status`) so the very first lock
+    // call does not race TCP setup and get misclassified as redis-error.
+    await this.waitForReady(3000);
 
     if (this.options.pubsub !== false) {
-      try {
-        await this.startSubscriptionsInternal();
-      } catch (err) {
-        // Pub/Sub degradation must not disable lock coordination.
-        this.logger?.warn?.(
-          `${TAG} Pub/Sub subscription unavailable; change notices degraded to readConsistencyInterval polling: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        try { this.subClient?.disconnect?.(); } catch { /* ignore */ }
-        this.subClient = undefined;
-      }
+      await this.ensureSubscribed();
+    }
+  }
+
+  private async ensureSubscribed(): Promise<void> {
+    if (this.closed || !this.client || this.subClient || this.sharedUnsubscribe || this.subStarting) {
+      return;
+    }
+    this.subStarting = true;
+    try {
+      await this.startSubscriptionsInternal();
+    } catch (err) {
+      // Pub/Sub degradation must not disable lock coordination; onClientReady retries on reconnect.
+      this.logger?.warn?.(
+        `${TAG} Pub/Sub subscription unavailable; change notices degraded to readConsistencyInterval polling: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      try { this.subClient?.disconnect?.(); } catch { /* ignore */ }
+      this.subClient = undefined;
+    } finally {
+      this.subStarting = false;
     }
   }
 
@@ -258,6 +436,8 @@ export class LanceRedisCoordinator {
    * - Never throws on lock acquisition failure: returns `{ ran: false, reason }`
    *   distinguishing pure contention from Redis errors.
    * - Business exceptions from `fn` are always rethrown as-is.
+   * - Lock release errors after `fn` already succeeded log a warning and return
+   *   `{ ran: true, value }` instead of misreporting a committed write as failed.
    */
   async runExclusive<T>(
     scope: string,
@@ -270,12 +450,15 @@ export class LanceRedisCoordinator {
     const ttlMs = Math.max(1_000, Math.floor(opts.ttlMs ?? this.options.lockTtlMs ?? 30_000));
     const waitMs = Math.max(0, Math.floor(opts.waitMs ?? this.options.lockWaitMs ?? 10_000));
     const retryDelay = 100;
-    const retryCount = waitMs === 0 ? 0 : Math.max(1, Math.ceil(waitMs / (retryDelay * 2)));
+    // Redlock sleeps retryDelay ± retryJitter (mean = retryDelay), so divide by retryDelay.
+    const retryCount = waitMs === 0 ? 0 : Math.max(1, Math.ceil(waitMs / retryDelay));
     const resource = `${this.basePrefix()}:${scope}`;
 
-    let entered = false;
+    let fnCompleted = false;
+    let fnThrew = false;
+    let fnValue!: T;
     try {
-      const value = await this.redlock.using(
+      await this.redlock.using(
         [resource],
         ttlMs,
         {
@@ -285,13 +468,26 @@ export class LanceRedisCoordinator {
           automaticExtensionThreshold: Math.max(200, Math.floor(ttlMs * 0.3)),
         },
         async (signal) => {
-          entered = true;
-          return fn(signal);
+          try {
+            fnValue = await fn(signal);
+            fnCompleted = true;
+            return fnValue;
+          } catch (bizErr) {
+            fnThrew = true;
+            throw bizErr;
+          }
         },
       );
-      return { ran: true, value };
+      return { ran: true, value: fnValue };
     } catch (err) {
-      if (entered) throw err; // business failure — never swallow or convert
+      if (fnThrew) throw err; // business failure — never swallow or convert
+      if (fnCompleted) {
+        // Operation already committed; release() failed (e.g. Redis blip or TTL expired).
+        this.logger?.warn?.(
+          `${TAG} lock release failed for ${scope} after operation succeeded: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return { ran: true, value: fnValue };
+      }
       const reason = await this.classifyAcquireFailure(err);
       this.logger?.warn?.(
         `${TAG} lock not acquired for ${scope} (reason=${reason}, waitMs=${waitMs})`,
@@ -325,25 +521,27 @@ export class LanceRedisCoordinator {
 
   /**
    * Publish a change notice for this dataset (throttled with trailing edge).
-   * Never blocks the write hot path; errors are logged and swallowed.
+   * Always sends the latest `writeGen` on the trailing edge. Never blocks the
+   * write hot path; errors are logged and swallowed.
    */
   publishChange(writeGen: number): void {
     if (this.closed || this.options.pubsub === false || !this.client) return;
     const now = Date.now();
     const throttleMs = Math.max(10, this.options.publishThrottleMs ?? 100);
-    if (this.publishTimer) return; // trailing publish already scheduled
+    this.pendingPublishGen = writeGen;
+    if (this.publishTimer) return; // trailing publish will send the updated pendingPublishGen
     const elapsed = now - this.lastPublishedAt;
     if (elapsed >= throttleMs) {
       this.lastPublishedAt = now;
-      this.lastPublishedGen = writeGen;
       void this.client.publish(this.changesChannel(), this.buildPayload(writeGen)).catch(this.onPublishError);
     } else {
       this.publishTimer = setTimeout(() => {
         this.publishTimer = undefined;
         if (this.closed || !this.client) return;
         this.lastPublishedAt = Date.now();
-        this.lastPublishedGen = writeGen;
-        void this.client.publish(this.changesChannel(), this.buildPayload(writeGen)).catch(this.onPublishError);
+        void this.client
+          .publish(this.changesChannel(), this.buildPayload(this.pendingPublishGen))
+          .catch(this.onPublishError);
       }, throttleMs - elapsed);
       this.publishTimer.unref?.();
     }
@@ -364,24 +562,46 @@ export class LanceRedisCoordinator {
     this.changeHandler = cb;
   }
 
+  private handleRawNotice = (raw: string): void => {
+    try {
+      const msg = JSON.parse(raw) as { origin?: string; datasetHash?: string; writeGen?: number };
+      if (msg.datasetHash !== this.datasetHash || msg.origin === this.selfId) return;
+      this.changeHandler?.(typeof msg.writeGen === "number" ? msg.writeGen : 0);
+    } catch { /* ignore malformed message */ }
+  };
+
   private async startSubscriptionsInternal(): Promise<void> {
     if (!this.client) return;
+    if (this.sharedSubscriber) {
+      const unsub = await this.sharedSubscriber.addListener(this.changesChannel(), this.handleRawNotice);
+      if (this.closed) {
+        await unsub();
+        return;
+      }
+      this.sharedUnsubscribe = unsub;
+      return;
+    }
     // Dedicated duplicate() connection: never run SUBSCRIBE on command/lock client.
     // Subscriber queues commands until its own connection is ready (unlike the
     // fail-fast lock client which disables the offline queue).
-    this.subClient = this.client.duplicate({ enableOfflineQueue: true });
-    this.subClient.on("error", this.onClientError);
-    this.subClient.on("message", (...args: Array<unknown>) => {
+    const sub = this.client.duplicate({ enableOfflineQueue: true });
+    sub.on("error", this.onClientError);
+    sub.on("message", (...args: Array<unknown>) => {
       const channel = String(args[0] ?? "");
       const raw = String(args[1] ?? "");
       if (channel !== this.changesChannel()) return;
-      try {
-        const msg = JSON.parse(raw) as { origin?: string; datasetHash?: string; writeGen?: number };
-        if (msg.datasetHash !== this.datasetHash || msg.origin === this.selfId) return;
-        this.changeHandler?.(typeof msg.writeGen === "number" ? msg.writeGen : 0);
-      } catch { /* ignore malformed message */ }
+      this.handleRawNotice(raw);
     });
-    await this.subClient.subscribe(this.changesChannel());
+    this.subClient = sub;
+    await sub.subscribe(this.changesChannel());
+    if (this.closed) {
+      this.subClient = undefined;
+      try { await sub.unsubscribe(this.changesChannel()); } catch { /* ignore */ }
+      try {
+        if (typeof sub.quit === "function") await sub.quit();
+        else sub.disconnect?.();
+      } catch { sub.disconnect?.(); }
+    }
   }
 
   /** Close subscriptions/timers and owned connections. Safe to call multiple times. */
@@ -393,6 +613,11 @@ export class LanceRedisCoordinator {
       clearTimeout(this.publishTimer);
       this.publishTimer = undefined;
     }
+    const unsub = this.sharedUnsubscribe;
+    this.sharedUnsubscribe = undefined;
+    if (unsub) {
+      try { await unsub(); } catch { /* ignore */ }
+    }
     const sub = this.subClient;
     this.subClient = undefined;
     if (sub) {
@@ -402,13 +627,18 @@ export class LanceRedisCoordinator {
         else sub.disconnect?.();
       } catch { sub.disconnect?.(); }
     }
-    if (this.ownsClient && this.client) {
-      try {
-        if (typeof this.client.quit === "function") await this.client.quit();
-        else this.client.disconnect?.();
-      } catch { this.client.disconnect?.(); }
-    }
+    const client = this.client;
     this.client = undefined;
+    if (client) {
+      client.removeListener?.("error", this.onClientError);
+      client.removeListener?.("ready", this.onClientReady);
+      if (this.ownsClient) {
+        try {
+          if (typeof client.quit === "function") await client.quit();
+          else client.disconnect?.();
+        } catch { client.disconnect?.(); }
+      }
+    }
     this.redlock = undefined;
   }
 }

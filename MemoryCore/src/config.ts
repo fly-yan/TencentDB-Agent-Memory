@@ -7,6 +7,9 @@
  * Minimal config (zero config): {} — all fields have sensible defaults.
  */
 
+import { readLanceEnvConfig } from "./utils/env-config.js";
+import { isRemoteLanceUri } from "./core/store/lancedb/uri.js";
+
 // ============================
 // Type definitions
 // ============================
@@ -713,10 +716,10 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
     : undefined;
   // Cluster coordination across machines is only valid on shared remote storage.
   if (clusterConfig?.enabled) {
-    const isRemoteUri = Boolean(lancedbUri && /^[a-z][a-z0-9+.-]*:\/\//i.test(lancedbUri.trim()));
-    if (!isRemoteUri) {
+    const effectiveLanceUri = lancedbUri?.trim() || readLanceEnvConfig().uri.trim();
+    if (!effectiveLanceUri || !isRemoteLanceUri(effectiveLanceUri)) {
       throw new Error(
-        'lancedb.cluster.enabled requires memory.lancedb.uri to be a remote shared URI (e.g. "s3://bucket/prefix"); local directories cannot be shared across cluster nodes',
+        'lancedb.cluster.enabled requires memory.lancedb.uri (or LANCEDB_URI) to be a remote shared URI (e.g. "s3://bucket/prefix"); local directories cannot be shared across cluster nodes',
       );
     }
   }
@@ -728,7 +731,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
     lancedbOptimizeAfterWrites !== undefined ||
     lancedbOptimizeIntervalMs !== undefined ||
     lancedbOptimizeCleanupDays !== undefined ||
-    Boolean(obj(lancedbGroup, "cluster"));
+    hasClusterGroup;
   const lancedbConfig: LanceDbConfig | undefined = hasLanceDbConfig
     ? {
         ...(lancedbUri ? { uri: lancedbUri } : {}),
