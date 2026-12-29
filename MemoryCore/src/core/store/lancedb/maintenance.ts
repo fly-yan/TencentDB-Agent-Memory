@@ -150,6 +150,8 @@ export class LanceAutoMaintenance {
   private lastRunStartedAt = 0;
   private baselineGen = 0;
   private lastCompletedGen = 0;
+  private lastPrunedGen = 0;
+  private hasUnprunedFoldVersions = false;
 
   // Explicit pending tasks — never inferred solely from writeGeneration.
   private startupPending = false;
@@ -182,6 +184,8 @@ export class LanceAutoMaintenance {
     this.started = true;
     this.baselineGen = this.deps.getWriteGeneration();
     this.lastCompletedGen = this.baselineGen;
+    this.lastPrunedGen = this.baselineGen;
+    this.hasUnprunedFoldVersions = false;
     this.startupPending = true;
     this.startupNextAttemptAt = Date.now();
     this.armIntervalTimer();
@@ -275,8 +279,16 @@ export class LanceAutoMaintenance {
   private async runIntervalPass(): Promise<void> {
     if (this.stopped || this.inFlight) return;
     if (!this.deps.canRun() || this.deps.isReindexing()) return;
-    // Skip idle passes: nothing was written since the last completed fold.
-    if (this.deps.getWriteGeneration() === this.lastCompletedGen) return;
+    // Skip idle passes:
+    // - without retention configured, skip when nothing was written since the last fold;
+    // - with retention configured, still run if writes OR fold-only passes created
+    //   unpruned versions since the last completed prune pass.
+    const currentGen = this.deps.getWriteGeneration();
+    if (this.cleanupOlderThanDays !== undefined) {
+      if (currentGen === this.lastPrunedGen && !this.hasUnprunedFoldVersions) return;
+    } else if (currentGen === this.lastCompletedGen) {
+      return;
+    }
     // A recent pass already compacted/folded the tables; next tick can handle retention.
     if (this.remainingCooldownMs() > 0) return;
 
@@ -311,11 +323,12 @@ export class LanceAutoMaintenance {
             continue;
           }
           this.writePending = false;
-          this.writeBackoffStep = 0;
           const ok = await this.runPass("write-threshold", { indexFoldOnly: true, targets: ["L1", "L0"] });
-          if (!ok && !this.stopped) {
+          if (ok) {
+            this.writeBackoffStep = 0;
+          } else if (!this.stopped) {
             this.writePending = true;
-            this.writeBackoffStep = 1;
+            this.writeBackoffStep += 1;
             this.writeNextAttemptAt = Date.now() + this.backoffDelay(this.writeBackoffStep);
           }
           continue;
@@ -359,7 +372,9 @@ export class LanceAutoMaintenance {
         if (!table) continue;
         const indices = await table.listIndices();
         if (this.stopped) return;
-        const ftsIndices = indices.filter((i) => i.indexType.toLowerCase().includes("fts"));
+        const ftsIndices = indices.filter((i) =>
+          ["fts", "inverted"].includes((i.indexType ?? "").toLowerCase()),
+        );
         for (const idx of ftsIndices) {
           const stats = await table.indexStats(idx.name);
           if (this.stopped) return;
@@ -405,6 +420,12 @@ export class LanceAutoMaintenance {
         if (this.stopped) return false;
         if (res.failedTables.length === 0) {
           this.lastCompletedGen = startGen;
+          if (!options.indexFoldOnly && options.cleanupOlderThanDays !== undefined) {
+            this.lastPrunedGen = startGen;
+            this.hasUnprunedFoldVersions = false;
+          } else {
+            this.hasUnprunedFoldVersions = true;
+          }
           this.deps.logger?.debug?.(
             `${TAG} background maintenance completed (reason=${reason}, tables=${res.optimizedTables.join(",")})`,
           );
@@ -427,9 +448,14 @@ export class LanceAutoMaintenance {
     const tracked = task.then((ok) => {
       this.inFlight = false;
       this.currentPass = null;
-      // Cover writes that landed while this pass was running — even when the
-      // periodic timer is disabled. Follow-up folds never prune. Never runs after stop().
-      if (!this.stopped && this.deps.getWriteGeneration() !== startGen) {
+      // Cover bursts of >= afterWrites that landed while this pass was running
+      // (since noteWrite skips while inFlight) without firing full passes for
+      // single tail writes. Follow-up folds never prune. Never runs after stop().
+      if (
+        ok &&
+        !this.stopped &&
+        this.deps.getWriteGeneration() - this.baselineGen >= this.afterWrites
+      ) {
         const dueAt = Date.now() + Math.max(this.retryDelayMs, this.remainingCooldownMs());
         this.writeNextAttemptAt = this.writePending
           ? Math.min(this.writeNextAttemptAt, dueAt)

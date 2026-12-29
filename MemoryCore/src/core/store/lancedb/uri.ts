@@ -18,9 +18,10 @@ export interface ResolvedLanceConnection {
   safeRegion?: string;
 }
 
-/** True when `uri` uses an object-store / remote URI scheme (e.g. `s3://`, `gs://`, `cos://`). */
+/** True when `uri` uses an object-store / remote URI scheme (e.g. `s3://`, `gs://`, `cos://`; excludes `file://`). */
 export function isRemoteLanceUri(uri: string): boolean {
-  return /^[a-z][a-z0-9+.-]*:\/\//i.test(uri.trim());
+  const trimmed = uri.trim();
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^file:\/\//i.test(trimmed);
 }
 
 /**
@@ -43,14 +44,48 @@ export function joinLanceUri(baseUri: string, ...segments: string[]): string {
  * logging or writing it to `manifest.json`.
  */
 export function sanitizeLanceUri(uri: string): string {
-  if (!isRemoteLanceUri(uri)) return uri;
-  return uri.replace(/^([a-z][a-z0-9+.-]*:\/\/)([^/@]+)@/i, "$1***@");
+  const trimmed = uri.trim();
+  if (!isRemoteLanceUri(trimmed)) return uri;
+  return trimmed.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]+@/i, "$1***@");
+}
+
+const STORAGE_OPTION_ALIASES: Record<string, string> = {
+  endpoint: "endpoint",
+  aws_endpoint: "endpoint",
+  awsEndpoint: "endpoint",
+  region: "region",
+  aws_region: "region",
+  awsRegion: "region",
+  access_key_id: "access_key_id",
+  aws_access_key_id: "access_key_id",
+  accessKeyId: "access_key_id",
+  awsAccessKeyId: "access_key_id",
+  secret_access_key: "secret_access_key",
+  aws_secret_access_key: "secret_access_key",
+  secretAccessKey: "secret_access_key",
+  awsSecretAccessKey: "secret_access_key",
+  session_token: "session_token",
+  aws_session_token: "session_token",
+  sessionToken: "session_token",
+  awsSessionToken: "session_token",
+  allow_http: "allow_http",
+  aws_allow_http: "allow_http",
+  allowHttp: "allow_http",
+  awsAllowHttp: "allow_http",
+  virtual_hosted_style_request: "virtual_hosted_style_request",
+  aws_virtual_hosted_style_request: "virtual_hosted_style_request",
+  virtualHostedStyleRequest: "virtual_hosted_style_request",
+  awsVirtualHostedStyleRequest: "virtual_hosted_style_request",
+};
+
+function normalizeStorageOptionKey(key: string): string {
+  return STORAGE_OPTION_ALIASES[key] ?? key;
 }
 
 function setIfNonEmpty(target: Record<string, string>, key: string, value: string | undefined): void {
   if (typeof value !== "string") return;
   const trimmed = value.trim();
-  if (trimmed.length > 0) target[key] = trimmed;
+  if (trimmed.length > 0) target[normalizeStorageOptionKey(key)] = trimmed;
 }
 
 /**

@@ -28,6 +28,7 @@ export async function reindexTables(
   onProgress: ((done: number, total: number, layer: "L1" | "L0") => void) | undefined,
   canContinue: () => boolean,
   retry: <T>(label: string, fn: () => Promise<T>) => Promise<T> = (_label, fn) => fn(),
+  refreshTable?: (table: Table) => Promise<void>,
 ): Promise<LanceReindexResult> {
   let l1Count = 0;
   let l0Count = 0;
@@ -38,6 +39,12 @@ export async function reindexTables(
       interrupted = true;
       continue;
     }
+    if (!canContinue()) {
+      interrupted = true;
+      break;
+    }
+
+    await refreshTable?.(table);
     if (!canContinue()) {
       interrupted = true;
       break;

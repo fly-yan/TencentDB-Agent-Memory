@@ -134,47 +134,39 @@ export class LanceEmbeddingMetaStore {
   async write(meta: LanceEmbeddingMeta): Promise<void> {
     const serialized = JSON.stringify(meta);
     const table = this.getTable();
-    let tablePersisted = false;
 
-    if (table) {
-      try {
-        await this.retry("_writeEmbeddingMeta", () =>
-          table
-            .mergeInsert("key")
-            .whenMatchedUpdateAll()
-            .whenNotMatchedInsertAll()
-            .execute([{ key: EMBEDDING_META_KEY, payload: serialized }]),
-        );
-        tablePersisted = true;
-      } catch (err) {
-        this.logger?.warn?.(
-          `${TAG} failed to persist embedding metadata to table: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        if (this.isRemote) {
-          throw err;
-        }
-      }
-    } else if (this.isRemote) {
+    if (!table) {
       throw new Error(`${TAG} embedding metadata table is not initialized`);
     }
 
-    let localPersisted = false;
+    try {
+      await this.retry("_writeEmbeddingMeta", () =>
+        table
+          .mergeInsert("key")
+          .whenMatchedUpdateAll()
+          .whenNotMatchedInsertAll()
+          .execute([{ key: EMBEDDING_META_KEY, payload: serialized }]),
+      );
+    } catch (err) {
+      this.logger?.warn?.(
+        `${TAG} failed to persist embedding metadata to table: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw err;
+    }
+
     // Keep local JSON mirror for backward compatibility with existing local tooling/tests.
     if (!this.isRemote) {
       try {
         fs.writeFileSync(this._path(), serialized, "utf8");
-        localPersisted = true;
       } catch (err) {
         this.logger?.warn?.(
-          `${TAG} failed to persist embedding metadata: ${err instanceof Error ? err.message : String(err)}`,
+          `${TAG} failed to persist embedding metadata mirror: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
 
-    // Update in-memory cache only after persistence succeeds so memory never diverges from storage.
-    if (tablePersisted || localPersisted) {
-      this.cached = { ...meta };
-    }
+    // Update in-memory cache only after canonical table persistence succeeds.
+    this.cached = { ...meta };
   }
 
   hasPending(): boolean {

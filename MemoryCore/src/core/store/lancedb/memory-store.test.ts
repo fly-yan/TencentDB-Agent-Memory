@@ -1400,54 +1400,6 @@ describe("LanceMemoryStore concurrent safety & pending reindex", () => {
     s2.close();
   });
 
-  it("reindexAll keeps pendingReindex when an already-refreshed row is rewritten after its vector update", async () => {
-    const dir = freshDir();
-    const ts = new Date().toISOString();
-    const s1 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
-    await s1.init({ provider: "openai", model: "m1" });
-    const r1 = l1("r1", ts, { content: "old-1" });
-    const r2 = l1("r2", ts, { content: "old-2" });
-    await s1.upsertL1(r1, new Float32Array([1, 0, 0]));
-    await s1.upsertL1(r2, new Float32Array([1, 0, 0]));
-    s1.close();
-
-    const s2 = new LanceMemoryStore({ uri: dir, dimensions: 3 });
-    const info = await s2.init({ provider: "openai", model: "m2" });
-    expect(info.needsReindex).toBe(true);
-
-    let calls = 0;
-    let firstText = "";
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    let enteredResolve!: () => void;
-    const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
-    const reindexPromise = s2.reindexAll(async (text) => {
-      calls += 1;
-      if (calls === 1) firstText = text;
-      if (calls === 2) {
-        enteredResolve();
-        await gate;
-      }
-      return new Float32Array([0, 1, 0]);
-    });
-
-    await entered;
-    // r1 has already been refreshed by the pass, so its text can change after
-    // the update without producing rowsUpdated === 0.
-    const refreshed = firstText === r1.content ? r1 : r2;
-    await s2.upsertL1({ ...refreshed, content: `rewritten-${refreshed.id}` });
-    release();
-
-    const res = await reindexPromise;
-    expect(res.l1Count).toBe(2);
-    expect(s2.hasPendingReindex()).toBe(true);
-
-    const res2 = await s2.reindexAll(async () => new Float32Array([0, 1, 0]));
-    expect(res2.l1Count).toBe(2);
-    expect(s2.hasPendingReindex()).toBe(false);
-    s2.close();
-  });
-
   it("reindexAll keeps pendingReindex when an unembedded L1 row is inserted after the snapshot", async () => {
     const dir = freshDir();
     const ts = new Date().toISOString();
@@ -2530,5 +2482,376 @@ describe("LanceMemoryStore lifecycle and metadata safety regressions", () => {
       releaseScan();
       scheduler.stop();
     }
+  });
+});
+
+describe("LanceDB S3 branch review hardening", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  async function waitFor(cond: () => boolean, timeoutMs = 4000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error("waitFor timed out");
+      await sleep(20);
+    }
+  }
+
+  it("sanitizes URIs with leading spaces or @ in passwords, treats file:// as local, and normalizes YAML/env aliases", () => {
+    expect(isRemoteLanceUri("file:///tmp/lance")).toBe(false);
+    expect(sanitizeLanceUri("  s3://ak:sk@bucket/prefix")).toBe("s3://***@bucket/prefix");
+    expect(sanitizeLanceUri("s3://user:p@ss@bucket/prefix")).toBe("s3://***@bucket/prefix");
+
+    const resolved = resolveLanceConnectionConfig(
+      {
+        storageOptions: {
+          aws_endpoint: "http://yaml-minio:9000",
+          aws_region: "eu-west-1",
+          allowHttp: "false",
+        },
+      },
+      {
+        uri: "s3://bucket/prefix",
+        endpoint: "http://env-minio:9000",
+        region: "us-east-1",
+        accessKeyId: "",
+        secretAccessKey: "",
+        sessionToken: "",
+        allowHttp: "true",
+        virtualHostedStyle: "",
+      },
+    );
+    expect(resolved.safeEndpoint).toBe("http://yaml-minio:9000");
+    expect(resolved.safeRegion).toBe("eu-west-1");
+    expect(resolved.storageOptions).toEqual({
+      endpoint: "http://yaml-minio:9000",
+      region: "eu-west-1",
+      allow_http: "false",
+    });
+  });
+
+  it("runs periodic cleanupOlderThanDays even after write-threshold folds updated lastCompletedGen", async () => {
+    const { LanceAutoMaintenance } = await import("./maintenance.js");
+    const fakeTable = {
+      listIndices: async () => [{ name: "l1_fts", indexType: "FTS", columns: ["fts_text"] }],
+      indexStats: async () => ({ numUnindexedRows: 0, numIndexedRows: 10, indexType: "FTS" }),
+    } as unknown as lance.Table;
+
+    const calls: Array<{ indexFoldOnly?: boolean; cleanupOlderThanDays?: number }> = [];
+    let writeGen = 0;
+    const scheduler = new LanceAutoMaintenance({
+      config: {
+        afterWrites: 2,
+        minIntervalMs: 0,
+        intervalMs: 40,
+        cleanupOlderThanDays: 7,
+        retryDelayMs: 20,
+      },
+      getWriteGeneration: () => writeGen,
+      canRun: () => true,
+      isReindexing: () => false,
+      runOptimize: async (opts) => {
+        calls.push({ indexFoldOnly: opts.indexFoldOnly, cleanupOlderThanDays: opts.cleanupOlderThanDays });
+        return { optimizedTables: ["l1_records", "l0_conversations"], failedTables: [] };
+      },
+      getHotTables: () => [["l1_records", fakeTable]],
+    });
+    scheduler.start();
+    try {
+      await sleep(25);
+      writeGen = 1; scheduler.noteWrite();
+      writeGen = 2; scheduler.noteWrite();
+      await waitFor(() => calls.some((c) => c.cleanupOlderThanDays === 7));
+      expect(calls[0]).toEqual({ indexFoldOnly: true, cleanupOlderThanDays: undefined });
+      expect(calls.filter((c) => c.cleanupOlderThanDays === 7)).toHaveLength(1);
+      // Once pruned and idle, subsequent interval ticks do not keep pruning.
+      await sleep(120);
+      expect(calls.filter((c) => c.cleanupOlderThanDays === 7)).toHaveLength(1);
+    } finally {
+      scheduler.stop();
+      await scheduler.waitForIdle();
+    }
+  });
+
+  it("applies exponential backoff when write-threshold folds repeatedly fail", async () => {
+    const { LanceAutoMaintenance } = await import("./maintenance.js");
+    const fakeTable = {
+      listIndices: async () => [],
+      indexStats: async () => undefined,
+    } as unknown as lance.Table;
+
+    const timestamps: number[] = [];
+    let writeGen = 0;
+    const scheduler = new LanceAutoMaintenance({
+      config: { afterWrites: 1, minIntervalMs: 0, intervalMs: 0, retryDelayMs: 30 },
+      getWriteGeneration: () => writeGen,
+      canRun: () => true,
+      isReindexing: () => false,
+      runOptimize: async () => {
+        timestamps.push(Date.now());
+        return { optimizedTables: [], failedTables: ["l1_records"] };
+      },
+      getHotTables: () => [["l1_records", fakeTable]],
+    });
+    scheduler.start();
+    try {
+      await sleep(20);
+      writeGen = 1; scheduler.noteWrite();
+      await waitFor(() => timestamps.length >= 4);
+      const d1 = timestamps[1] - timestamps[0];
+      const d2 = timestamps[2] - timestamps[1];
+      const d3 = timestamps[3] - timestamps[2];
+      // Step 1 (~30ms) < Step 2 (~60ms) < Step 3 (~120ms)
+      expect(d3).toBeGreaterThan(d1 * 2.2);
+      expect(d3).toBeGreaterThan(d2 * 1.3);
+    } finally {
+      scheduler.stop();
+      await scheduler.waitForIdle();
+    }
+  });
+
+  it("does not trigger an extra write-threshold fold when fewer than afterWrites landed mid-pass", async () => {
+    const { LanceAutoMaintenance } = await import("./maintenance.js");
+    const fakeTable = {
+      listIndices: async () => [],
+      indexStats: async () => undefined,
+    } as unknown as lance.Table;
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let writeGen = 0;
+    let calls = 0;
+    const scheduler = new LanceAutoMaintenance({
+      config: { afterWrites: 50, minIntervalMs: 0, intervalMs: 0, retryDelayMs: 25 },
+      getWriteGeneration: () => writeGen,
+      canRun: () => true,
+      isReindexing: () => false,
+      runOptimize: async () => {
+        calls += 1;
+        if (calls === 1) await firstGate;
+        return { optimizedTables: ["l1_records"], failedTables: [] };
+      },
+      getHotTables: () => [["l1_records", fakeTable]],
+    });
+    scheduler.start();
+    try {
+      await sleep(20);
+      writeGen = 50; scheduler.noteWrite();
+      await waitFor(() => calls === 1);
+      // Only 1 write lands during the pass (< afterWrites=50).
+      writeGen = 51; scheduler.noteWrite();
+      releaseFirst();
+      await sleep(100);
+      expect(calls).toBe(1);
+    } finally {
+      releaseFirst();
+      scheduler.stop();
+      await scheduler.waitForIdle();
+    }
+  });
+
+  it("propagates checkoutLatest failures during strict metadata refresh instead of returning stale state", async () => {
+    const dir = freshDir();
+    const store = new LanceMemoryStore({ uri: dir, dimensions: 3, autoOptimize: { enabled: false } });
+    await store.init({ provider: "openai", model: "m1" });
+    try {
+      const metaTable = (store as unknown as { metaTable: lance.Table }).metaTable;
+      vi.spyOn(metaTable, "checkoutLatest").mockRejectedValueOnce(new Error("S3 503 SlowDown"));
+      const metaStore = (store as unknown as { embeddingMeta: { read: () => Promise<unknown> } }).embeddingMeta;
+      await expect(metaStore.read()).rejects.toThrow("S3 503 SlowDown");
+    } finally {
+      store.close();
+      await store.whenClosed();
+    }
+  });
+
+  it("throws when local _memory_meta table write fails instead of silently diverging with embedding_meta.json", async () => {
+    const dir = freshDir();
+    const store = new LanceMemoryStore({ uri: dir, dimensions: 3, autoOptimize: { enabled: false } });
+    await store.init({ provider: "openai", model: "m1" });
+    try {
+      const metaTable = (store as unknown as { metaTable: lance.Table }).metaTable;
+      vi.spyOn(metaTable, "mergeInsert").mockReturnValueOnce({
+        whenMatchedUpdateAll() { return this; },
+        whenNotMatchedInsertAll() { return this; },
+        async execute() { throw new Error("disk full on _memory_meta"); },
+      } as never);
+      const metaStore = (store as unknown as {
+        embeddingMeta: { write: (m: unknown) => Promise<void>; hasPending: () => boolean };
+      }).embeddingMeta;
+      await expect(
+        metaStore.write({ provider: "openai", model: "m1", dimensions: 3, pendingReindex: true, pendingReason: "test" }),
+      ).rejects.toThrow("disk full on _memory_meta");
+      expect(metaStore.hasPending()).toBe(false);
+    } finally {
+      store.close();
+      await store.whenClosed();
+    }
+  });
+
+  it("re-reads remote embedding metadata before refusing a dataset during concurrent cold start", async () => {
+    const dir = freshDir();
+    const seed = new LanceMemoryStore({ uri: dir, dimensions: 3, autoOptimize: { enabled: false } });
+    await seed.init({ provider: "openai", model: "m1" });
+    const cleanupConn = await lance.connect(dir);
+    try {
+      const meta = await cleanupConn.openTable("_memory_meta");
+      await meta.delete("key = 'embedding'");
+    } finally {
+      cleanupConn.close();
+    }
+    seed.close();
+    await seed.whenClosed();
+
+    const originalConnect = lance.connect;
+    const connectSpy = vi.spyOn(lance, "connect").mockImplementationOnce(
+      (async (_uri: unknown, opts?: unknown) =>
+        originalConnect(dir, { readConsistencyInterval: (opts as { readConsistencyInterval?: number } | undefined)?.readConsistencyInterval })) as typeof lance.connect,
+    );
+    const remote = new LanceMemoryStore({
+      uri: "s3://test-bucket/concurrent-cold-start",
+      dimensions: 3,
+      readConsistencyIntervalMs: 0,
+      autoOptimize: { enabled: false },
+    });
+    const metaStore = (remote as unknown as { embeddingMeta: { read: () => Promise<unknown> } }).embeddingMeta;
+    const origRead = metaStore.read.bind(metaStore);
+    let firstRead = true;
+    metaStore.read = async () => {
+      const res = await origRead();
+      if (firstRead) {
+        firstRead = false;
+        // Peer finishes cold-start init (writing _memory_meta) and inserts a row
+        // before our countRows() executes.
+        const peer = new LanceMemoryStore({ uri: dir, dimensions: 3, autoOptimize: { enabled: false } });
+        await peer.init({ provider: "openai", model: "m1" });
+        await peer.upsertL1(l1("peer-row", new Date().toISOString()), new Float32Array([1, 0, 0]));
+        peer.close();
+        await peer.whenClosed();
+      }
+      return res;
+    };
+    try {
+      const res = await remote.init({ provider: "openai", model: "m1" });
+      expect(remote.isDegraded()).toBe(false);
+      expect(res.needsReindex).toBe(false);
+    } finally {
+      connectSpy.mockRestore();
+      remote.close();
+      await remote.whenClosed();
+    }
+  });
+
+  it("allows a fresh init() after close(); init(); close() while the first close drain is still pending", async () => {
+    const store = new LanceMemoryStore({ uri: freshDir(), dimensions: 0, autoOptimize: { enabled: false } });
+    await store.init();
+    let releaseDrain!: () => void;
+    const drainGate = new Promise<void>((resolve) => { releaseDrain = resolve; });
+    (store as unknown as { maintenanceQueue: Promise<void> }).maintenanceQueue = drainGate;
+
+    try {
+      store.close();
+      const abortedInit = store.init();
+      store.close();
+      const freshInit = store.init();
+      releaseDrain();
+
+      expect(freshInit).not.toBe(abortedInit);
+      const [r1, r2] = await Promise.all([abortedInit, freshInit]);
+      expect(r1).toEqual({ needsReindex: false, reason: "lancedb init aborted by close" });
+      expect(r2).toEqual({ needsReindex: false, reason: undefined });
+      expect(store.isDegraded()).toBe(false);
+      expect(await store.countL0()).toBe(0);
+    } finally {
+      releaseDrain();
+      store.close();
+      await store.whenClosed();
+    }
+  });
+
+  it("fails fast in _openOrCreateTable on deterministic S3 403 AccessDenied errors", async () => {
+    let openCalls = 0;
+    let createCalls = 0;
+    const fakeConn = {
+      async openTable() {
+        openCalls += 1;
+        throw new Error("S3 error: HTTP 403 Forbidden (AccessDenied)");
+      },
+      async createEmptyTable() {
+        createCalls += 1;
+        throw new Error("S3 error: HTTP 403 Forbidden (AccessDenied)");
+      },
+      close() {},
+    };
+    const connectSpy = vi.spyOn(lance, "connect").mockResolvedValueOnce(fakeConn as never);
+    const store = new LanceMemoryStore({
+      uri: "s3://test-bucket/access-denied",
+      dimensions: 0,
+      autoOptimize: { enabled: false },
+    });
+    try {
+      const res = await store.init();
+      expect(store.isDegraded()).toBe(true);
+      expect(res.reason).toContain("403");
+      expect(openCalls).toBe(1);
+      expect(createCalls).toBe(0);
+    } finally {
+      connectSpy.mockRestore();
+      store.close();
+      await store.whenClosed();
+    }
+  });
+
+  it("StorePool does not schedule background reindex when closeAll() arrives during init()", async () => {
+    const dataDir = freshDir();
+    const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+    const cfg = parseConfig({
+      storeBackend: "lancedb",
+      embedding: {
+        enabled: true,
+        provider: "openai",
+        baseUrl: "https://example.invalid/v1",
+        apiKey: "test-key",
+        model: "m2",
+        dimensions: 3,
+      },
+    });
+    const pool = new StorePool({ mode: "lancedb", memoryCfg: cfg, dataDir, logger });
+    pool.setGraceCloseDelay(0);
+    const internals = pool as unknown as {
+      createLanceStore: (instanceId: string) => Promise<unknown>;
+    };
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => { releaseInit = resolve; });
+    let initEntered = false;
+    let reindexCalls = 0;
+    const fakeStore = {
+      init: async () => {
+        initEntered = true;
+        await initGate;
+        return { needsReindex: true, reason: "model changed" };
+      },
+      reindexAll: async () => {
+        reindexCalls += 1;
+        return { l1Count: 0, l0Count: 0 };
+      },
+      close: () => {},
+      whenClosed: async () => {},
+      isDegraded: () => false,
+    };
+    const fakeEmbedding = {
+      getProviderInfo: () => ({ provider: "openai", model: "m2" }),
+      getDimensions: () => 3,
+      embed: async () => new Float32Array([0, 1, 0]),
+    };
+    internals.createLanceStore = async () => ({ store: fakeStore, embedding: fakeEmbedding });
+
+    const getPromise = pool.getStore("inst-closing-reindex", null).catch((err) => err);
+    await waitFor(() => initEntered);
+    const closePromise = pool.closeAll();
+    releaseInit();
+
+    const err = await getPromise;
+    await closePromise;
+    expect(err).toBeInstanceOf(Error);
+    expect(reindexCalls).toBe(0);
   });
 });

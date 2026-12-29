@@ -84,6 +84,8 @@ const L0_TABLE = "l0_conversations";
 const PROFILE_TABLE = "profiles";
 const ZERO_VEC_BUFFER = 8;
 const COMMIT_CONFLICT_RE = /commit conflict|retryable commit|concurrent.*commit|version.*already exists/i;
+const NON_RETRYABLE_STORAGE_ERROR_RE =
+  /access\s*denied|forbidden|\b403\b|unauthorized|\b401\b|invalidaccesskeyid|signaturedoesnotmatch|nosuchbucket|invalidbucketname|expiredtoken|invalidtoken|permission\s*denied|\bEACCES\b|\bEROFS\b/i;
 const DEFAULT_COMMIT_MAX_RETRIES = 4;
 const DEFAULT_COMMIT_BASE_DELAY_MS = 50;
 const TABLE_OPEN_CREATE_MAX_ATTEMPTS = 8;
@@ -96,6 +98,11 @@ export type { LanceAutoOptimizeOptions, LanceOptimizeOptions, LanceOptimizeResul
 export function isRetryableCommitConflict(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return COMMIT_CONFLICT_RE.test(msg);
+}
+
+function isNonRetryableStorageError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return NON_RETRYABLE_STORAGE_ERROR_RE.test(msg);
 }
 
 export interface LanceMemoryStoreOptions {
@@ -164,7 +171,7 @@ export class LanceMemoryStore implements IMemoryStore {
       isRemote: this.isRemote,
       logger: this.logger,
       getTable: () => this.metaTable,
-      refreshTable: () => this._refreshTable(this.metaTable, true),
+      refreshTable: () => this._refreshTable(this.metaTable, true, true),
       retry: (label, fn) => this._withCommitRetry(label, fn),
     });
     this.vecReady = this.dimensions > 0;
@@ -242,7 +249,11 @@ export class LanceMemoryStore implements IMemoryStore {
    * Pull the latest committed table version before read-check-write paths on
    * remote object storage so another worker's write isn't missed by a stale handle.
    */
-  private async _refreshTable(table: Table | undefined, force = false): Promise<void> {
+  private async _refreshTable(
+    table: Table | undefined,
+    force = false,
+    throwOnError = false,
+  ): Promise<void> {
     if (!table || (!force && !this.isRemote)) return;
     const maybeCheckout = (table as unknown as { checkoutLatest?: () => Promise<void> }).checkoutLatest;
     if (typeof maybeCheckout === "function") {
@@ -252,6 +263,7 @@ export class LanceMemoryStore implements IMemoryStore {
         this.logger?.warn?.(
           `${TAG} checkoutLatest failed: ${err instanceof Error ? err.message : String(err)}`,
         );
+        if (throwOnError) throw err;
       }
     }
   }
@@ -409,7 +421,7 @@ export class LanceMemoryStore implements IMemoryStore {
     const lifecycle = generation ?? this.lifecycleGeneration;
     const l1 = this.l1;
     const l0 = this.l0;
-    const saved = await this.embeddingMeta.read();
+    let saved = await this.embeddingMeta.read();
     this._assertLifecycleCurrent(lifecycle);
     let hasData = false;
     if (l1 || l0) {
@@ -418,6 +430,13 @@ export class LanceMemoryStore implements IMemoryStore {
       const l0Count = l0 ? await l0.countRows() : 0;
       this._assertLifecycleCurrent(lifecycle);
       hasData = l1Count + l0Count > 0;
+    }
+    if (saved === null && hasData) {
+      // A peer node on concurrent cold-start may have committed `_memory_meta`
+      // and then inserted rows between our initial metadata read and countRows().
+      // Re-read metadata once before treating it as missing.
+      saved = await this.embeddingMeta.read();
+      this._assertLifecycleCurrent(lifecycle);
     }
     if (this.isRemote && saved === null && hasData) {
       throw new Error(
@@ -553,20 +572,24 @@ export class LanceMemoryStore implements IMemoryStore {
     this._assertLifecycleCurrent(generation);
     for (const table of [l1, l0]) {
       if (!table) continue;
-      const fields = (await table.schema()).fields;
-      this._assertLifecycleCurrent(generation);
-      if (fields.some((f) => f.name === "vector")) {
-        await table.dropColumns(["vector"]);
+      await this._withCommitRetry(`migrateVectorColumns(${table.name})`, async () => {
+        await this._refreshTable(table, true);
         this._assertLifecycleCurrent(generation);
-      }
-      if (this.dimensions > 0) {
-        const vectorType = new arrow.FixedSizeList(
-          this.dimensions,
-          new arrow.Field("item", new arrow.Float32(), true),
-        );
-        await table.addColumns(new arrow.Field("vector", vectorType, true));
+        const fields = (await table.schema()).fields;
         this._assertLifecycleCurrent(generation);
-      }
+        if (fields.some((f) => f.name === "vector")) {
+          await table.dropColumns(["vector"]);
+          this._assertLifecycleCurrent(generation);
+        }
+        if (this.dimensions > 0) {
+          const vectorType = new arrow.FixedSizeList(
+            this.dimensions,
+            new arrow.Field("item", new arrow.Float32(), true),
+          );
+          await table.addColumns(new arrow.Field("vector", vectorType, true));
+          this._assertLifecycleCurrent(generation);
+        }
+      });
     }
   }
 
@@ -593,12 +616,14 @@ export class LanceMemoryStore implements IMemoryStore {
       try {
         return await conn.openTable(name);
       } catch (openErr) {
+        if (isNonRetryableStorageError(openErr)) throw openErr;
         lastErr = openErr;
       }
       this._assertLifecycleCurrent(generation);
       try {
         return await createFn();
       } catch (createErr) {
+        if (isNonRetryableStorageError(createErr)) throw createErr;
         lastErr = createErr;
       }
       const delayMs =
@@ -782,9 +807,16 @@ export class LanceMemoryStore implements IMemoryStore {
   close(): void {
     if (this.closing) {
       // A queued init() (which waits for the drain) must not reopen the store
-      // after a second close() raced with the first drain.
+      // after a second close() raced with the first drain, and a subsequent
+      // init() after this close() must not reuse the aborted init promise.
       this.closeRequested = true;
       this.lifecycleGeneration += 1;
+      if (this.initPromise) {
+        const abortedInit = this.initPromise;
+        this.initPromise = undefined;
+        const prevClose = this.closePromise;
+        this.closePromise = Promise.allSettled([prevClose, abortedInit]).then(() => undefined);
+      }
       return;
     }
     this.closeRequested = false;
@@ -796,6 +828,7 @@ export class LanceMemoryStore implements IMemoryStore {
     const maintenance = this.autoMaintenance;
     const connToClose = this.conn;
     const initAtClose = this.initPromise;
+    const prevClose = this.closePromise;
     // Snapshot the maintenance gate synchronously: closing=true prevents any new
     // optimize/reindex tasks from enqueuing after this point, so awaiting this
     // barrier drains everything that was already queued or running. close() never
@@ -814,7 +847,7 @@ export class LanceMemoryStore implements IMemoryStore {
     this.embeddingInfo = undefined;
     this.embeddingMeta.reset();
     const drain = (async (): Promise<void> => {
-      await Promise.allSettled([initAtClose, maintenance?.waitForIdle(), barrier]);
+      await Promise.allSettled([prevClose, initAtClose, maintenance?.waitForIdle(), barrier]);
       try {
         if (generation === this.lifecycleGeneration) this.embeddingMeta.reset();
         connToClose?.close();
@@ -911,17 +944,18 @@ export class LanceMemoryStore implements IMemoryStore {
     try {
       // Match SQLite: never treat an empty timestamp as expired, and refuse a
       // single pass that would remove more than 80% of the table (bad cutoff).
+      const table = this.l1;
+      await this._refreshTable(table);
       const expiredWhere = `updated_time != '' AND updated_time < ${lit(cutoffIso)}`;
-      const expired = await this.l1.countRows(expiredWhere);
+      const expired = await table.countRows(expiredWhere);
       if (expired <= 0) return 0;
-      const total = await this.l1.countRows();
+      const total = await table.countRows();
       if (total > 0 && expired / total > 0.8) {
         this.logger?.warn?.(
           `${TAG} deleteL1Expired blocked: would delete ${expired}/${total} rows (>80%), cutoff=${cutoffIso}`,
         );
         return 0;
       }
-      const table = this.l1;
       await this._withCommitRetry("deleteL1Expired", () => table.delete(expiredWhere));
       const deleted = Math.max(0, total - (await table.countRows()));
       if (deleted > 0) this._noteDataModification();
@@ -1119,17 +1153,18 @@ export class LanceMemoryStore implements IMemoryStore {
     try {
       // Match SQLite: never treat an empty timestamp as expired, and refuse a
       // single pass that would remove more than 80% of the table (bad cutoff).
+      const table = this.l0;
+      await this._refreshTable(table);
       const expiredWhere = `recorded_at != '' AND recorded_at < ${lit(cutoffIso)}`;
-      const expired = await this.l0.countRows(expiredWhere);
+      const expired = await table.countRows(expiredWhere);
       if (expired <= 0) return 0;
-      const total = await this.l0.countRows();
+      const total = await table.countRows();
       if (total > 0 && expired / total > 0.8) {
         this.logger?.warn?.(
           `${TAG} deleteL0Expired blocked: would delete ${expired}/${total} rows (>80%), cutoff=${cutoffIso}`,
         );
         return 0;
       }
-      const table = this.l0;
       await this._withCommitRetry("deleteL0Expired", () => table.delete(expiredWhere));
       const deleted = Math.max(0, total - (await table.countRows()));
       if (deleted > 0) this._noteDataModification();
@@ -1329,7 +1364,7 @@ export class LanceMemoryStore implements IMemoryStore {
           const row = buildProfileRow(r);
           const { id: _id, ...updateValues } = row;
           await this._withCommitRetry(`syncProfiles(${r.id})`, async () => {
-            await this._refreshTable(table, true);
+            await this._refreshTable(table, true, true);
             const res = await table.update({
               where: `id = ${lit(r.id)} AND version = ${r.baselineVersion}`,
               values: updateValues as Record<string, string | number>,
@@ -1344,7 +1379,7 @@ export class LanceMemoryStore implements IMemoryStore {
             }
             // No row matched (id, baselineVersion): distinguish between a version
             // conflict on an existing row vs. a first-time insert of a missing row.
-            await this._refreshTable(table, true);
+            await this._refreshTable(table, true, true);
             const existing = await table.query().where(`id = ${lit(r.id)}`).limit(1).toArray();
             if (existing.length > 0) {
               const current = num((existing[0] as Row).version);
@@ -1359,7 +1394,7 @@ export class LanceMemoryStore implements IMemoryStore {
               .execute([row]);
             const inserted = num((mergeRes as unknown as { numInsertedRows?: number })?.numInsertedRows, 1);
             if (inserted === 0) {
-              await this._refreshTable(table, true);
+              await this._refreshTable(table, true, true);
               const raced = await table.query().where(`id = ${lit(r.id)}`).limit(1).toArray();
               const current = raced.length > 0 ? num((raced[0] as Row).version) : -1;
               throw new Error(
@@ -1470,6 +1505,7 @@ export class LanceMemoryStore implements IMemoryStore {
         onProgress,
         () => !this.closing && Boolean(this.conn) && !this.degraded,
         <T>(label: string, fn: () => Promise<T>) => this._withCommitRetry(label, fn),
+        (table) => this._refreshTable(table),
       );
       if (!result.interrupted && !this.closing && this.conn && !this.degraded) {
         if (this.writeGeneration !== generationBefore) {

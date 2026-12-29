@@ -251,21 +251,13 @@ export class StorePool {
         const pooledStore = await this.createLanceStore(instanceId);
 
         // 初始化 Store (建表/检查连接) — 完成后再写入 pool，确保并发命中方拿到的总是已初始化实例
+        let initResult: { needsReindex: boolean; reason?: string } | undefined;
         try {
           const providerInfo =
             pooledStore.embedding && !(pooledStore.embedding instanceof NoopEmbeddingService)
               ? pooledStore.embedding.getProviderInfo()
               : undefined;
-          const initResult = await pooledStore.store.init(providerInfo);
-          if (initResult.needsReindex) {
-            pooledStore.needsReindex = true;
-            pooledStore.reindexReason = initResult.reason;
-            this.logger.warn(
-              `${TAG} Store ${instanceId} (lancedb) requires reindex` +
-              `${initResult.reason ? `: ${initResult.reason}` : ""}`,
-            );
-            this.scheduleLanceReindex(instanceId, pooledStore);
-          }
+          initResult = await pooledStore.store.init(providerInfo);
         } catch (e) {
           this.logger.warn(`${TAG} Store init failed for ${instanceId}: ${e}`);
         }
@@ -278,6 +270,16 @@ export class StorePool {
             // ignore
           }
           throw new Error(`${TAG} StorePool is closing`);
+        }
+
+        if (initResult?.needsReindex) {
+          pooledStore.needsReindex = true;
+          pooledStore.reindexReason = initResult.reason;
+          this.logger.warn(
+            `${TAG} Store ${instanceId} (lancedb) requires reindex` +
+            `${initResult.reason ? `: ${initResult.reason}` : ""}`,
+          );
+          this.scheduleLanceReindex(instanceId, pooledStore);
         }
 
         // 初始化失败进入降级状态时不写入 pool，避免瞬时网络/存储抖动导致实例永久降级
